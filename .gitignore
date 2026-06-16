@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local environment
+.env
+.env.*
+
+# OWTracker runtime data
+data/**
+screenshots/**
+archives/**
+cache/**
+tmp_debug/**
+
+# Keep empty runtime directories in the repository
+!data/.gitkeep
+!screenshots/.gitkeep
+!archives/.gitkeep
+!cache/.gitkeep
+
+# Logs and generated debug artifacts
+*.log
+*.jsonl
+*.sqlite
+*.sqlite3
+*.db
+*.bak
