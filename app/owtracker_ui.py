@@ -168,6 +168,10 @@ PLAYER_NOTE_LABELS = {
     "bad": ("\u83dc", "\u83dc\u903c"),
 }
 
+WATCH_KDA_THRESHOLD = 3.0
+WATCH_WIN_RATE_THRESHOLD = 50.0
+WATCH_LABEL = "\u4f4e?"
+
 PLAYER_COLUMNS = (
     ("note", "Mark", 0.04, 48),
     ("team", "Side", 0.055, 62),
@@ -1131,6 +1135,7 @@ class OWTrackerUI:
         self.player_tree.tag_configure("blue", foreground="#b8e7ff")
         self.player_tree.tag_configure("red", foreground="#ffc1b8")
         self.player_tree.tag_configure("missing_hero", foreground="#ffd58a", background="#261b0b")
+        self.player_tree.tag_configure("watch_signal", background="#221b0d")
         self.player_tree.bind("<Configure>", self.resize_player_columns)
         self.player_tree.bind("<ButtonRelease-1>", self.handle_player_row_click)
 
@@ -1850,11 +1855,21 @@ class OWTrackerUI:
             tag = team if team in ("blue", "red") else ""
             stripe = "even" if index % 2 == 0 else "odd"
             missing_hero = view_mode == "match" and not self.player_value(player, "match_hero_name")
+            watch_signal = bool(self.player_watch_signal(player))
             item_id = self.player_tree.insert(
                 "",
                 "end",
                 values=self.format_player_values(player),
-                tags=tuple(item_tag for item_tag in (stripe, tag, "missing_hero" if missing_hero else "") if item_tag),
+                tags=tuple(
+                    item_tag
+                    for item_tag in (
+                        stripe,
+                        tag,
+                        "missing_hero" if missing_hero else "",
+                        "watch_signal" if watch_signal else "",
+                    )
+                    if item_tag
+                ),
             )
             self.player_row_sort_values[item_id] = self.player_sort_values(player)
             self.player_row_players[item_id] = player_dict
@@ -2447,7 +2462,7 @@ class OWTrackerUI:
             hero = self.player_value(player, "hero_name") or self.player_value(player, "hero_summary") or ""
 
         return (
-            self.note_short_label(self.player_value(player, "note_kind")),
+            self.player_mark_label(player),
             TEAM_LABELS.get(team, team.title()),
             self.player_value(player, "player_name", ""),
             hero,
@@ -2498,6 +2513,7 @@ class OWTrackerUI:
         teammate_wr = self.format_percent(history.get("teammate_win_rate"))
         opponent_wr = self.format_percent(history.get("opponent_win_rate"))
         total_wr = self.format_percent(history.get("win_rate"))
+        watch_message = self.player_watch_message(history)
         avg_kad = (
             f"{self.format_decimal(history.get('avg_eliminations'))}/"
             f"{self.format_decimal(history.get('avg_assists'))}/"
@@ -2527,6 +2543,8 @@ class OWTrackerUI:
             f"total WR {total_wr}    teammate W-D-L {teammate_wld} | WR {teammate_wr}    opponent W-D-L {opponent_wld} | WR {opponent_wr}",
             f"heroes: {hero_summary}",
         ]
+        if watch_message:
+            lines.insert(0, watch_message)
         if recent:
             lines.append("recent:")
             for row in recent:
@@ -2603,6 +2621,46 @@ class OWTrackerUI:
         if note_kind is None:
             return ""
         return PLAYER_NOTE_LABELS.get(str(note_kind), ("", ""))[0]
+
+    def player_mark_label(self, player: object) -> str:
+        note_label = self.note_short_label(self.player_value(player, "note_kind"))
+        if note_label:
+            return note_label
+        return self.player_watch_signal(player)
+
+    def player_watch_signal(self, player: object) -> str:
+        return WATCH_LABEL if self.player_watch_message(player) else ""
+
+    def player_watch_message(self, player: object) -> str:
+        matches = int(self.player_value(player, "history_matches", self.player_value(player, "matches", 0)) or 0)
+        # During a lobby scan, one stored match means this is the second encounter now.
+        minimum_matches = 1 if self.view_mode == "scan" else 2
+        if matches < minimum_matches:
+            return ""
+
+        stat_matches = int(
+            self.player_value(player, "history_stat_matches", self.player_value(player, "stat_matches", 0)) or 0
+        )
+        if stat_matches < 1:
+            return ""
+
+        kda = self.player_value(player, "history_kda", self.player_value(player, "kda"))
+        total_win_rate = self.player_value(player, "history_win_rate", self.player_value(player, "win_rate"))
+        if kda is None or total_win_rate is None:
+            return ""
+
+        try:
+            kda_value = float(kda)
+            win_rate_value = float(total_win_rate)
+        except (TypeError, ValueError):
+            return ""
+
+        if kda_value < WATCH_KDA_THRESHOLD and win_rate_value < WATCH_WIN_RATE_THRESHOLD:
+            return (
+                f"soft warning: seen {matches}, KDA {kda_value:.2f} < {WATCH_KDA_THRESHOLD:.1f}, "
+                f"Total WR {win_rate_value:.1f}% < {WATCH_WIN_RATE_THRESHOLD:.0f}%"
+            )
+        return ""
 
     @staticmethod
     def format_wdl(wins: object, draws: object, losses: object) -> str:
@@ -2715,7 +2773,7 @@ class OWTrackerUI:
             hero = self.player_value(player, "hero_name") or self.player_value(player, "hero_summary") or ""
 
         return {
-            "note": str(self.player_value(player, "note_kind", "") or "").casefold(),
+            "note": self.player_mark_label(player).casefold(),
             "team": str(self.player_value(player, "team", "") or "").casefold(),
             "player": str(self.player_value(player, "player_name", "") or "").casefold(),
             "hero": str(hero).casefold(),
