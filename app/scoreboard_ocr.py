@@ -182,8 +182,27 @@ def run_ocr(
     return output
 
 
+def is_cjk_character(character: str) -> bool:
+    return "\u4e00" <= character <= "\u9fff"
+
+
+def is_latin_character(character: str) -> bool:
+    if not character.isalpha() or is_cjk_character(character):
+        return False
+    try:
+        import unicodedata
+
+        return "LATIN" in unicodedata.name(character)
+    except ValueError:
+        return bool(re.match(r"[A-Za-z]", character))
+
+
 def normalize_latin_name(text: str) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9_-]", "", text).upper()
+    normalized = "".join(
+        character
+        for character in text.strip().upper()
+        if character.isdecimal() or character in "_-" or is_latin_character(character)
+    )
     normalized = normalized.strip("_-")
     return normalized
 
@@ -194,13 +213,22 @@ def choose_player_name(texts: list[tuple[str, float]]) -> tuple[Optional[str], f
 
     for text, confidence in texts:
         latin = normalize_latin_name(text)
-        if 3 <= len(latin) <= 16 and re.search(r"[A-Z]", latin):
+        if 3 <= len(latin) <= 16 and any(is_latin_character(character) for character in latin):
             latin_candidates.append((confidence, latin))
             continue
 
-        cjk = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9_-]", "", text).strip()
+        cjk = "".join(
+            character
+            for character in text.strip()
+            if is_cjk_character(character)
+            or character.isdecimal()
+            or character in "_-"
+            or is_latin_character(character)
+        )
         has_cjk = bool(re.search(r"[\u4e00-\u9fff]", cjk))
-        has_latin = bool(re.search(r"[A-Za-z]", cjk))
+        has_latin = any(is_latin_character(character) for character in cjk)
+        if not has_cjk and not has_latin:
+            continue
         if has_cjk and has_latin and len(cjk) < 4:
             continue
         if 2 <= len(cjk) <= 16:
@@ -220,7 +248,9 @@ def choose_player_name(texts: list[tuple[str, float]]) -> tuple[Optional[str], f
 
 
 def is_latin_player_name(name: str) -> bool:
-    return bool(re.search(r"[A-Za-z]", name)) and not bool(re.search(r"[\u4e00-\u9fff]", name))
+    return any(is_latin_character(character) for character in name) and not bool(
+        re.search(r"[\u4e00-\u9fff]", name)
+    )
 
 
 def name_candidate_from_texts(source: str, texts: list[tuple[str, float]]) -> NameCandidate | None:
@@ -248,8 +278,9 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
     for name, items in groups.items():
         best_confidence = max(item.confidence for item in items)
         is_latin = any(item.is_latin for item in items)
-        letters = len(re.findall(r"[A-Za-z]", name))
+        letters = sum(1 for character in name if is_latin_character(character))
         digits = len(re.findall(r"[0-9]", name))
+        crop_labels = {item.source.split(":", 1)[0] for item in items}
         vote_bonus = min(0.14, 0.035 * (len(items) - 1))
         length_bonus = min(0.14, len(name) * 0.009)
         source_bonus = 0.0
@@ -264,16 +295,54 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
         cjk_penalty = 0.35 if has_latin and not is_latin else 0.0
         short_penalty = 0.06 if is_latin and letters <= 3 else 0.0
         digit_penalty = 0.22 if is_latin and digits > max(letters, 1) else 0.0
+        right_guard_digit_penalty = (
+            0.20
+            if is_latin
+            and digits >= 2
+            and all("right_guard" in item.source for item in items)
+            else 0.0
+        )
 
-        longer_variant_bonus = 0.0
-        shorter_variant_penalty = 0.0
-        for other_name in groups:
+        containment_bonus = 0.0
+        containment_penalty = 0.0
+        for other_name, other_items in groups.items():
             if other_name == name:
                 continue
+            other_best_confidence = max(item.confidence for item in other_items)
+            other_crop_labels = {item.source.split(":", 1)[0] for item in other_items}
             if len(name) > len(other_name) and other_name and other_name in name:
-                longer_variant_bonus = max(longer_variant_bonus, 0.20)
+                # A longer string that contains a clean shorter one is often
+                # badge/title bleed at the crop edge (for example SHANE being
+                # read as EMASHANE). Only trust it if multiple independent
+                # crop positions support it with clearly stronger confidence.
+                has_independent_support = len(crop_labels) >= 2
+                clearly_stronger = best_confidence >= other_best_confidence + 0.08
+                prefix_restoration = (
+                    other_name
+                    and name.endswith(other_name)
+                    and 1 <= len(name) - len(other_name) <= 2
+                    and best_confidence >= other_best_confidence - 0.08
+                )
+                if prefix_restoration:
+                    containment_bonus = max(containment_bonus, 0.16)
+                elif has_independent_support and clearly_stronger:
+                    containment_bonus = max(containment_bonus, 0.08)
+                else:
+                    containment_penalty = max(containment_penalty, 0.20)
             if len(name) < len(other_name) and name and name in other_name:
-                shorter_variant_penalty = max(shorter_variant_penalty, 0.16)
+                # Do not punish the shorter candidate by default; it may be
+                # the true white player name while the longer one came from a
+                # contaminated crop. Give it a small lift if independent crops
+                # or white/gray preprocessing agree.
+                likely_missing_prefix = (
+                    other_name.endswith(name)
+                    and 1 <= len(other_name) - len(name) <= 2
+                    and other_best_confidence >= best_confidence - 0.08
+                )
+                if likely_missing_prefix:
+                    containment_penalty = max(containment_penalty, 0.22)
+                elif len(crop_labels) >= 2 or crop_labels != other_crop_labels:
+                    containment_bonus = max(containment_bonus, 0.06)
 
         score = (
             best_confidence
@@ -281,11 +350,12 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
             + length_bonus
             + source_bonus
             + latin_bonus
-            + longer_variant_bonus
+            + containment_bonus
             - cjk_penalty
             - short_penalty
             - digit_penalty
-            - shorter_variant_penalty
+            - right_guard_digit_penalty
+            - containment_penalty
         )
         scored.append((score, best_confidence, name))
 
@@ -497,8 +567,8 @@ def choose_player_name_from_votes(
 
         # Lobby scans need to stay snappy. A clear Latin hit from the normal
         # nameplate crop is usually better than the white mask on HDR captures.
-        if generic_candidate and generic_candidate.is_latin:
-            letters = len(re.findall(r"[A-Za-z]", generic_candidate.name))
+        if fast and generic_candidate and generic_candidate.is_latin:
+            letters = sum(1 for character in generic_candidate.name if is_latin_character(character))
             minimum_confidence = 0.72 if label.endswith("base") else 0.65
             short_name_threshold = 0.65 if fast else 0.86
             strong_short_name = letters == 3 and generic_candidate.confidence >= short_name_threshold
@@ -528,11 +598,29 @@ def choose_player_name_from_votes(
 
         name, confidence = rank_name_candidates(candidates)
         if name and is_latin_player_name(name):
-            letters = len(re.findall(r"[A-Za-z]", name))
-            if (letters >= 4 and confidence >= 0.68) or (letters == 3 and confidence >= 0.92):
+            letters = sum(1 for character in name if is_latin_character(character))
+            crop_label_count = len({candidate.source.split(":", 1)[0] for candidate in candidates})
+            source_kind_count = len(
+                {
+                    candidate.source.split(":", 1)[1]
+                    for candidate in candidates
+                    if ":" in candidate.source
+                }
+            )
+            if fast and ((letters >= 4 and confidence >= 0.68) or (letters == 3 and confidence >= 0.92)):
+                return name, confidence
+            if (
+                not fast
+                and (crop_label_count >= 2 or source_kind_count >= 2)
+                and ((letters >= 4 and confidence >= 0.82) or (letters == 3 and confidence >= 0.94))
+            ):
                 return name, confidence
 
         if fast or label != "base":
+            continue
+
+        name, confidence = rank_name_candidates(candidates)
+        if name and confidence >= 0.72:
             continue
 
         if deadline is not None and time.monotonic() >= deadline:
@@ -567,9 +655,21 @@ def name_range_variants(
     *,
     fast: bool,
 ) -> list[tuple[str, float, float]]:
+    # The left edge of the nameplate often contains the circular level/rank
+    # badge. It is not part of the player name, and HDR bloom can make OCR
+    # read its rim or icon as letters. Keep the base crop for safety, but give
+    # the voter cleaner crops that start just after the badge.
+    if fast:
+        return [
+            ("base", name_x1_ratio, name_x2_ratio),
+            ("badge_safe", name_x1_ratio + 0.018, name_x2_ratio + 0.020),
+            ("wide", name_x1_ratio + 0.004, name_x2_ratio + 0.035),
+        ]
     variants = [
         ("base", name_x1_ratio, name_x2_ratio),
-        ("wide", name_x1_ratio - 0.015, name_x2_ratio + 0.035),
+        ("badge_safe", name_x1_ratio + 0.018, name_x2_ratio + 0.020),
+        ("wide", name_x1_ratio + 0.004, name_x2_ratio + 0.035),
+        ("right_guard", name_x1_ratio, name_x2_ratio + 0.055),
     ]
     return variants
 
@@ -677,7 +777,7 @@ def extract_scoreboard_players(
             if candidate_name:
                 name = candidate_name
                 confidence = candidate_confidence
-            if not name:
+            if not name and not include_stats:
                 continue
 
             hero_slug = None
@@ -704,7 +804,7 @@ def extract_scoreboard_players(
                     hero_confidence = hero_match.confidence
                     save_auto_template_if_confident(
                         hero_slot_match,
-                        label=f"{team}_{slot_index}_{name}_{hero_match.slug}",
+                        label=f"{team}_{slot_index}_{name or 'blank'}_{hero_match.slug}",
                     )
 
             values: dict[str, Optional[int]] = {
@@ -730,7 +830,7 @@ def extract_scoreboard_players(
                 OcrPlayer(
                     team=team,
                     slot_index=slot_index,
-                    player_name=name,
+                    player_name=name or "",
                     player_confidence=confidence,
                     hero_slug=hero_slug,
                     hero_name=hero_name,
@@ -742,4 +842,9 @@ def extract_scoreboard_players(
     if not players:
         return [], "OCR ran, but no player names passed the confidence filters."
 
-    return players, f"Read {len(players)} player names from the scoreboard."
+    named_players = sum(1 for player in players if player.player_name.strip())
+    if named_players == len(players):
+        return players, f"Read {len(players)} player names from the scoreboard."
+    if named_players:
+        return players, f"Read {len(players)} scoreboard rows; {named_players} names passed OCR."
+    return players, f"Read {len(players)} scoreboard rows, but no player names passed OCR."

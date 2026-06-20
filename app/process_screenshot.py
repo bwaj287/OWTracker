@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +17,7 @@ from database import (
     find_near_duplicate_match,
     insert_match,
     known_player_name_counts,
+    latest_opening_scan_roster,
     latest_matches,
     match_fingerprint,
 )
@@ -24,6 +27,9 @@ from scoreboard_ocr import extract_scoreboard_players
 BASE_DIR = Path(__file__).resolve().parents[1]
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 MIN_VALID_PLAYER_RATIO = 0.5
+MAX_SCAN_NAME_BACKFILL_MINUTES = 45
+MIN_SCAN_BACKFILL_VISIBLE_NAMES = 3
+MIN_SCAN_BACKFILL_MATCH_RATIO = 0.60
 
 
 @dataclass(frozen=True)
@@ -259,6 +265,13 @@ def has_plausible_player_name(player: dict) -> bool:
     name = str(player.get("player_name", "")).strip()
     if len(name) < 3:
         return False
+    confidence = player.get("player_confidence")
+    if confidence is not None:
+        try:
+            if float(confidence) <= 0.05:
+                return False
+        except (TypeError, ValueError):
+            pass
     return any(character.isalpha() for character in name)
 
 
@@ -316,44 +329,73 @@ def is_subsequence(shorter: str, longer: str) -> bool:
 
 
 def should_use_known_name(normalized_name: str, known_normalized: str, known_matches: int) -> bool:
+    length_difference = len(known_normalized) - len(normalized_name)
     long_character_omission = (
         len(normalized_name) >= 8
-        and 1 <= len(known_normalized) - len(normalized_name) <= 2
+        and 1 <= length_difference <= 2
         and is_subsequence(normalized_name, known_normalized)
     )
     prefix_extension = (
-        len(normalized_name) >= 4
-        and 1 <= len(known_normalized) - len(normalized_name) <= 3
+        1 <= length_difference <= 3
         and known_normalized.startswith(normalized_name)
-    )
-    max_distance = 3 if prefix_extension else 2 if long_character_omission else 1
-    distance = edit_distance(normalized_name, known_normalized, max_distance=max_distance)
-    if known_matches >= 2:
-        return distance <= max_distance
-
-    if known_matches < 1:
-        return False
-
-    one_character_extension = (
-        len(known_normalized) - len(normalized_name) == 1
         and (
-            known_normalized.startswith(normalized_name)
-            or (len(normalized_name) >= 5 and known_normalized.endswith(normalized_name))
+            len(normalized_name) >= 4
+            or (
+                len(normalized_name) >= 7
+                and any(character.isdigit() for character in known_normalized[len(normalized_name):])
+            )
         )
     )
     suffix_extension = (
-        1 <= len(known_normalized) - len(normalized_name) <= 4
+        1 <= length_difference <= 3
+        and len(normalized_name) >= 7
+        and known_normalized.endswith(normalized_name)
+    )
+    leading_character_omission = (
+        length_difference == 1
         and len(normalized_name) >= 5
         and known_normalized.endswith(normalized_name)
     )
+    max_distance = 1
+    if prefix_extension or suffix_extension:
+        max_distance = min(6, max(2, length_difference))
+    elif long_character_omission:
+        max_distance = 2
+    distance = edit_distance(normalized_name, known_normalized, max_distance=max_distance)
     digit_name_substitution = (
         distance <= 1
         and any(character.isdigit() for character in normalized_name)
         and any(character.isdigit() for character in known_normalized)
     )
+    same_length_substitution = (
+        length_difference == 0
+        and len(normalized_name) >= 5
+        and distance <= 1
+    )
+    if known_matches >= 2:
+        return (
+            prefix_extension
+            or suffix_extension
+            or leading_character_omission
+            or digit_name_substitution
+            or long_character_omission
+            or same_length_substitution
+        ) and distance <= max_distance
+
+    if known_matches < 1:
+        return False
+
+    one_character_extension = (
+        length_difference == 1
+        and (
+            known_normalized.startswith(normalized_name)
+            or (len(normalized_name) >= 7 and known_normalized.endswith(normalized_name))
+        )
+    )
     return (
         one_character_extension
         or suffix_extension
+        or leading_character_omission
         or digit_name_substitution
         or long_character_omission
         or prefix_extension
@@ -374,7 +416,8 @@ def correct_scoreboard_player_names(players: list[dict]) -> list[dict]:
             known_matches = int(known.get("matches", 0) or 0)
             if not known_name or not should_use_known_name(normalized_name, known_normalized, known_matches):
                 continue
-            distance = edit_distance(normalized_name, known_normalized, max_distance=2)
+            distance_limit = min(6, max(2, abs(len(known_normalized) - len(normalized_name))))
+            distance = edit_distance(normalized_name, known_normalized, max_distance=distance_limit)
             score = (known_matches, -distance, len(known_name))
             if best_score is None or score > best_score:
                 best_name = known_name
@@ -384,6 +427,316 @@ def correct_scoreboard_player_names(players: list[dict]) -> list[dict]:
         corrected["player_name"] = best_name
         corrected_players.append(corrected)
     return corrected_players
+
+
+def normalize_name_for_scan_match(name: str) -> str:
+    return re.sub(r"[^\w]", "", name, flags=re.UNICODE).upper()
+
+
+def scan_names_match(left: str, right: str) -> bool:
+    left_normalized = normalize_name_for_scan_match(left)
+    right_normalized = normalize_name_for_scan_match(right)
+    if not left_normalized or not right_normalized:
+        return False
+    if left_normalized == right_normalized:
+        return True
+    if min(len(left_normalized), len(right_normalized)) < 5:
+        return False
+    return edit_distance(left_normalized, right_normalized, max_distance=1) <= 1
+
+
+def is_latin_name(value: str) -> bool:
+    if bool(re.search(r"[\u4e00-\u9fff]", value)):
+        return False
+    for character in value:
+        if not character.isalpha():
+            continue
+        try:
+            import unicodedata
+
+            if "LATIN" in unicodedata.name(character):
+                return True
+        except ValueError:
+            if re.match(r"[A-Za-z]", character):
+                return True
+    return False
+
+
+def should_replace_visible_name_with_scan(scoreboard_name: str, scan_name: str) -> bool:
+    scoreboard_name = scoreboard_name.strip()
+    scan_name = scan_name.strip()
+    if not scoreboard_name or not scan_name or scoreboard_name == scan_name:
+        return False
+
+    scoreboard_latin = is_latin_name(scoreboard_name)
+    scan_latin = is_latin_name(scan_name)
+    if scoreboard_latin and not scan_latin:
+        return False
+    if scan_latin and not scoreboard_latin:
+        return True
+    if not scoreboard_latin or not scan_latin:
+        return False
+
+    scoreboard_normalized = normalize_name_for_scan_match(scoreboard_name)
+    scan_normalized = normalize_name_for_scan_match(scan_name)
+    if len(scan_normalized) > len(scoreboard_normalized) and scoreboard_normalized in scan_normalized:
+        return True
+    if len(scoreboard_normalized) > len(scan_normalized) and scan_normalized in scoreboard_normalized:
+        return False
+    if len(scan_normalized) >= 5 and len(scan_normalized) > len(scoreboard_normalized):
+        distance_limit = min(3, len(scan_normalized) - len(scoreboard_normalized) + 1)
+        return edit_distance(scoreboard_normalized, scan_normalized, max_distance=distance_limit) <= distance_limit
+    return False
+
+
+def backfill_names_from_latest_scan(
+    players: list[dict],
+    *,
+    captured_at: str,
+    game_mode: str,
+    team_size: int | None,
+) -> tuple[list[dict], str | None]:
+    scan = latest_opening_scan_roster(
+        captured_at=captured_at,
+        game_mode=game_mode,
+        team_size=team_size,
+        max_age_minutes=MAX_SCAN_NAME_BACKFILL_MINUTES,
+    )
+    if scan is None:
+        hidden_count = sum(1 for player in players if not has_plausible_player_name(player))
+        if hidden_count:
+            return players, "Skipped hidden-name backfill: no recent - scan was available."
+        return players, None
+
+    scan_rows: list[dict] = []
+    for row in scan["players"]:
+        player_name = str(row["player_name"]).strip()
+        try:
+            slot_index = int(row["slot_index"])
+        except (TypeError, ValueError):
+            continue
+        scan_player = {"player_name": player_name}
+        if has_plausible_player_name(scan_player):
+            scan_rows.append(
+                {
+                    "team": str(row["team"]).strip().lower(),
+                    "slot_index": slot_index,
+                    "player_name": player_name,
+                }
+            )
+
+    hidden_count = sum(1 for player in players if not has_plausible_player_name(player))
+    visible_players = [player for player in players if has_plausible_player_name(player)]
+    if len(visible_players) < MIN_SCAN_BACKFILL_VISIBLE_NAMES:
+        if not hidden_count:
+            return players, None
+        return (
+            players,
+            f"Skipped scan #{scan['id']} name backfill: only {len(visible_players)} visible names in scoreboard.",
+        )
+
+    unmatched_scan_indexes = set(range(len(scan_rows)))
+    visible_matches: list[dict] = []
+    for player in visible_players:
+        player_team = str(player.get("team", "")).strip().lower()
+        player_name = str(player.get("player_name", "")).strip()
+        best_index = None
+        best_same_slot = False
+        for index in sorted(unmatched_scan_indexes):
+            scan_row = scan_rows[index]
+            if scan_row["team"] != player_team:
+                continue
+            if not scan_names_match(player_name, scan_row["player_name"]):
+                continue
+            same_slot = int(player.get("slot_index") or 0) == int(scan_row["slot_index"])
+            if best_index is None or (same_slot and not best_same_slot):
+                best_index = index
+                best_same_slot = same_slot
+        if best_index is None:
+            continue
+        unmatched_scan_indexes.remove(best_index)
+        visible_matches.append(
+            {
+                "team": player_team,
+                "scoreboard_slot": int(player.get("slot_index") or 0),
+                "scan_slot": int(scan_rows[best_index]["slot_index"]),
+                "scan_index": best_index,
+            }
+        )
+
+    required_matches = max(
+        MIN_SCAN_BACKFILL_VISIBLE_NAMES,
+        math.ceil(len(visible_players) * MIN_SCAN_BACKFILL_MATCH_RATIO),
+    )
+    if len(visible_matches) < required_matches:
+        if not hidden_count:
+            return players, None
+        return (
+            players,
+            (
+                f"Skipped scan #{scan['id']} name backfill: "
+                f"{len(visible_matches)}/{len(visible_players)} visible names matched, need {required_matches}."
+            ),
+        )
+
+    scan_rows_by_slot = {
+        (str(row["team"]).strip().lower(), int(row["slot_index"])): row
+        for row in scan_rows
+    }
+    trusted_scan_for_visible_corrections = (
+        str(scan.get("scan_status", "")).strip() in {"ok", "name_check"}
+        and team_size in (5, 6)
+        and len(scan_rows) >= team_size * 2
+    )
+    visible_corrections: list[str] = []
+    players_with_visible_corrections: list[dict] = []
+    for player in players:
+        corrected = dict(player)
+        if trusted_scan_for_visible_corrections and has_plausible_player_name(player):
+            team = str(player.get("team", "")).strip().lower()
+            try:
+                slot_index = int(player.get("slot_index"))
+            except (TypeError, ValueError):
+                slot_index = 0
+            scan_row = scan_rows_by_slot.get((team, slot_index))
+            if scan_row is not None:
+                scoreboard_name = str(player.get("player_name", "")).strip()
+                scan_name = str(scan_row["player_name"]).strip()
+                if should_replace_visible_name_with_scan(scoreboard_name, scan_name):
+                    corrected["player_name"] = scan_name
+                    corrected["player_confidence"] = max(float(corrected.get("player_confidence") or 0.0), 0.95)
+                    visible_corrections.append(f"{team}{slot_index}:{scoreboard_name}->{scan_name}")
+        players_with_visible_corrections.append(corrected)
+
+    if not hidden_count:
+        if visible_corrections:
+            preview = ", ".join(visible_corrections[:4])
+            suffix = "" if len(visible_corrections) <= 4 else f", +{len(visible_corrections) - 4} more"
+            return (
+                players_with_visible_corrections,
+                f"Corrected {len(visible_corrections)} visible name(s) from scan #{scan['id']}: {preview}{suffix}.",
+            )
+        return players_with_visible_corrections, None
+
+    matched_scan_indexes = {int(match["scan_index"]) for match in visible_matches}
+    missing_scan_rows_by_team: dict[str, list[dict]] = {"blue": [], "red": []}
+    for index, scan_row in enumerate(scan_rows):
+        if index in matched_scan_indexes:
+            continue
+        missing_scan_rows_by_team.setdefault(scan_row["team"], []).append(scan_row)
+
+    visible_count_by_team = {
+        team: sum(
+            1 for player in visible_players
+            if str(player.get("team", "")).strip().lower() == team
+        )
+        for team in ("blue", "red")
+    }
+    visible_match_count_by_team = {
+        team: sum(1 for match in visible_matches if match["team"] == team)
+        for team in ("blue", "red")
+    }
+    slot_mismatch_by_team = {
+        team: any(
+            match["team"] == team and match["scoreboard_slot"] != match["scan_slot"]
+            for match in visible_matches
+        )
+        for team in ("blue", "red")
+    }
+
+    backfilled_players: list[dict] = []
+    filled: list[str] = []
+    skipped_ambiguous = 0
+    hidden_by_team: dict[str, list[dict]] = {"blue": [], "red": []}
+    for index, player in enumerate(players_with_visible_corrections):
+        if not has_plausible_player_name(player):
+            hidden_by_team.setdefault(str(player.get("team", "")).strip().lower(), []).append(
+                {"index": index, "player": player}
+            )
+
+    replacements_by_index: dict[int, str] = {}
+    skipped_low_team_confidence = 0
+    for team, hidden_rows in hidden_by_team.items():
+        if not hidden_rows:
+            continue
+        missing_scan_rows = missing_scan_rows_by_team.get(team, [])
+        if not missing_scan_rows:
+            continue
+
+        team_visible_count = visible_count_by_team.get(team, 0)
+        team_match_count = visible_match_count_by_team.get(team, 0)
+        team_required_matches = max(2, math.ceil(team_visible_count * MIN_SCAN_BACKFILL_MATCH_RATIO))
+        if team_visible_count < 2 or team_match_count < team_required_matches:
+            skipped_low_team_confidence += len(hidden_rows)
+            continue
+
+        if len(hidden_rows) == 1 and len(missing_scan_rows) == 1:
+            replacements_by_index[hidden_rows[0]["index"]] = str(missing_scan_rows[0]["player_name"])
+            continue
+
+        if slot_mismatch_by_team.get(team):
+            skipped_ambiguous += len(hidden_rows)
+            continue
+
+        missing_by_slot = {
+            int(row["slot_index"]): str(row["player_name"])
+            for row in missing_scan_rows
+        }
+        for hidden in hidden_rows:
+            try:
+                slot_index = int(hidden["player"].get("slot_index"))
+            except (TypeError, ValueError):
+                slot_index = 0
+            replacement_name = missing_by_slot.get(slot_index)
+            if replacement_name:
+                replacements_by_index[hidden["index"]] = replacement_name
+            else:
+                skipped_ambiguous += 1
+
+    for index, player in enumerate(players_with_visible_corrections):
+        corrected = dict(player)
+        replacement_name = replacements_by_index.get(index)
+        if replacement_name:
+            try:
+                slot_index = int(corrected.get("slot_index"))
+            except (TypeError, ValueError):
+                slot_index = 0
+            team = str(corrected.get("team", "")).strip().lower()
+            corrected["player_name"] = replacement_name
+            corrected["player_confidence"] = max(float(corrected.get("player_confidence") or 0.0), 0.95)
+            filled.append(f"{team}{slot_index}:{replacement_name}")
+        backfilled_players.append(corrected)
+
+    if not filled:
+        if visible_corrections:
+            preview = ", ".join(visible_corrections[:4])
+            suffix = "" if len(visible_corrections) <= 4 else f", +{len(visible_corrections) - 4} more"
+            return (
+                backfilled_players,
+                f"Corrected {len(visible_corrections)} visible name(s) from scan #{scan['id']}: {preview}{suffix}.",
+            )
+        if skipped_low_team_confidence:
+            return (
+                backfilled_players,
+                (
+                    f"Skipped scan #{scan['id']} name backfill: "
+                    f"{skipped_low_team_confidence} hidden row(s) did not have enough same-team evidence."
+                ),
+            )
+        if skipped_ambiguous:
+            return (
+                backfilled_players,
+                f"Skipped scan #{scan['id']} name backfill: {skipped_ambiguous} hidden row(s) were ambiguous.",
+            )
+        return backfilled_players, None
+
+    change_items = filled + visible_corrections
+    preview = ", ".join(change_items[:4])
+    suffix = "" if len(change_items) <= 4 else f", +{len(change_items) - 4} more"
+    return (
+        backfilled_players,
+        f"Backfilled {len(filled)} hidden and corrected {len(visible_corrections)} visible name(s) from scan #{scan['id']}: {preview}{suffix}.",
+    )
 
 
 def is_valid_scoreboard_read(team_size: Optional[int], players: list[dict]) -> tuple[bool, str]:
@@ -425,8 +778,18 @@ def process_and_store_screenshot(path: Path) -> ProcessResult:
         include_stats=True,
         include_heroes=True,
     )
-    player_dicts = [asdict(player) for player in players if player.player_name.strip()]
+    player_dicts = [asdict(player) for player in players]
     player_dicts = correct_scoreboard_player_names(player_dicts)
+    player_dicts, backfill_message = backfill_names_from_latest_scan(
+        player_dicts,
+        captured_at=captured_at,
+        game_mode=game_mode,
+        team_size=team_size,
+    )
+    player_dicts = correct_scoreboard_player_names(player_dicts)
+    player_dicts = [player for player in player_dicts if has_plausible_player_name(player)]
+    if backfill_message:
+        ocr_message = f"{ocr_message} {backfill_message}"
 
     is_valid_scoreboard, validation_message = is_valid_scoreboard_read(team_size, player_dicts)
     match_id = None

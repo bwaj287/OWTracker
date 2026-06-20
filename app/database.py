@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +77,30 @@ def player_stat_signature(player: dict[str, Any] | sqlite3.Row) -> tuple[Any, ..
         value("damage"),
         value("healing"),
         value("mitigation"),
+    )
+
+
+def player_score_signature(player: dict[str, Any] | sqlite3.Row) -> tuple[Any, ...] | None:
+    def value(key: str) -> Any:
+        return player[key] if isinstance(player, sqlite3.Row) else player.get(key)
+
+    hero_slug = str(value("hero_slug") or "").strip().lower()
+    if not hero_slug:
+        return None
+    stats = (
+        value("eliminations"),
+        value("assists"),
+        value("deaths"),
+        value("damage"),
+        value("healing"),
+        value("mitigation"),
+    )
+    if any(item is None for item in stats):
+        return None
+    return (
+        str(value("team") or "").strip().lower(),
+        hero_slug,
+        *stats,
     )
 
 
@@ -182,7 +206,7 @@ def init_db(connection: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS player_notes (
             normalized_player_name TEXT PRIMARY KEY,
             player_name TEXT NOT NULL,
-            note_kind TEXT NOT NULL CHECK (note_kind IN ('thrower', 'toxic', 'smurf')),
+            note_kind TEXT NOT NULL CHECK (note_kind IN ('thrower', 'toxic', 'smurf', 'bad')),
             updated_at TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
@@ -194,6 +218,38 @@ def init_db(connection: sqlite3.Connection) -> None:
     }
     if "match_result" not in match_columns:
         connection.execute("ALTER TABLE matches ADD COLUMN match_result TEXT")
+
+    player_note_sql = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'player_notes'"
+    ).fetchone()
+    if player_note_sql and "'bad'" not in str(player_note_sql["sql"]):
+        connection.executescript(
+            """
+            ALTER TABLE player_notes RENAME TO player_notes_old;
+            CREATE TABLE player_notes (
+                normalized_player_name TEXT PRIMARY KEY,
+                player_name TEXT NOT NULL,
+                note_kind TEXT NOT NULL CHECK (note_kind IN ('thrower', 'toxic', 'smurf', 'bad')),
+                updated_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO player_notes (
+                normalized_player_name,
+                player_name,
+                note_kind,
+                updated_at,
+                created_at
+            )
+            SELECT
+                normalized_player_name,
+                player_name,
+                note_kind,
+                updated_at,
+                created_at
+            FROM player_notes_old;
+            DROP TABLE player_notes_old;
+            """
+        )
     if "match_fingerprint" not in match_columns:
         connection.execute("ALTER TABLE matches ADD COLUMN match_fingerprint TEXT")
 
@@ -259,7 +315,7 @@ def set_player_note(player_name: str, note_kind: str | None) -> None:
             connection.commit()
         return
 
-    if note_kind not in {"thrower", "toxic", "smurf"}:
+    if note_kind not in {"thrower", "toxic", "smurf", "bad"}:
         raise ValueError(f"Unknown player note kind: {note_kind}")
 
     now = utc_now()
@@ -517,12 +573,17 @@ def find_near_duplicate_match(
     players: list[dict[str, Any]],
     min_overlap: int = 8,
 ) -> sqlite3.Row | None:
-    current_signatures = {
+    current_named_signatures = {
         signature
         for player in players
         if (signature := player_stat_signature(player)) is not None
     }
-    if len(current_signatures) < min_overlap:
+    current_score_signatures = {
+        signature
+        for player in players
+        if (signature := player_score_signature(player)) is not None
+    }
+    if len(current_named_signatures) < min_overlap and len(current_score_signatures) < min_overlap:
         return None
 
     with connect() as connection:
@@ -549,6 +610,7 @@ def find_near_duplicate_match(
                 SELECT
                     team,
                     player_name,
+                    hero_slug,
                     eliminations,
                     assists,
                     deaths,
@@ -567,7 +629,14 @@ def find_near_duplicate_match(
                 for row in existing_rows
                 if (signature := player_stat_signature(row)) is not None
             }
-            if len(current_signatures & existing_signatures) >= min_overlap:
+            existing_score_signatures = {
+                signature
+                for row in existing_rows
+                if (signature := player_score_signature(row)) is not None
+            }
+            named_overlap = len(current_named_signatures & existing_signatures)
+            score_overlap = len(current_score_signatures & existing_score_signatures)
+            if named_overlap >= min_overlap or score_overlap >= min_overlap:
                 return match
 
     return None
@@ -584,6 +653,132 @@ def update_match_result(match_id: int, match_result: str | None) -> None:
         connection.execute(
             "UPDATE matches SET match_result = ? WHERE id = ?",
             (normalized_result, match_id),
+        )
+        connection.commit()
+
+
+def update_match_player_hero(
+    *,
+    match_id: int,
+    team: str,
+    slot_index: int,
+    hero_slug: str,
+    hero_name: str,
+    hero_confidence: float = 1.0,
+) -> None:
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE player_slots
+            SET hero_slug = ?,
+                hero_name = ?,
+                hero_confidence = ?
+            WHERE match_id = ?
+              AND team = ?
+              AND slot_index = ?
+            """,
+            (
+                hero_slug,
+                hero_name,
+                hero_confidence,
+                match_id,
+                team,
+                slot_index,
+            ),
+        )
+        connection.commit()
+
+
+def refresh_match_fingerprint(match_id: int) -> None:
+    with connect() as connection:
+        match = connection.execute(
+            "SELECT game_mode, team_size FROM matches WHERE id = ?",
+            (match_id,),
+        ).fetchone()
+        if match is None:
+            return
+        players = [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT
+                    team,
+                    slot_index,
+                    player_name,
+                    eliminations,
+                    assists,
+                    deaths,
+                    damage,
+                    healing,
+                    mitigation
+                FROM player_slots
+                WHERE match_id = ?
+                ORDER BY CASE team WHEN 'blue' THEN 0 ELSE 1 END, slot_index
+                """,
+                (match_id,),
+            ).fetchall()
+        ]
+        fingerprint = match_fingerprint(
+            game_mode=str(match["game_mode"]),
+            team_size=match["team_size"],
+            players=players,
+        )
+        connection.execute(
+            "UPDATE matches SET match_fingerprint = ? WHERE id = ?",
+            (fingerprint, match_id),
+        )
+        connection.commit()
+
+
+def update_match_player_name(
+    *,
+    match_id: int,
+    team: str,
+    slot_index: int,
+    player_name: str,
+) -> None:
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE player_slots
+            SET player_name = ?
+            WHERE match_id = ?
+              AND team = ?
+              AND slot_index = ?
+            """,
+            (
+                player_name.strip(),
+                match_id,
+                team,
+                slot_index,
+            ),
+        )
+        connection.commit()
+    refresh_match_fingerprint(match_id)
+
+
+def update_opening_scan_player_name(
+    *,
+    scan_id: int,
+    team: str,
+    slot_index: int,
+    player_name: str,
+) -> None:
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE opening_scan_players
+            SET player_name = ?
+            WHERE scan_id = ?
+              AND team = ?
+              AND slot_index = ?
+            """,
+            (
+                player_name.strip(),
+                scan_id,
+                team,
+                slot_index,
+            ),
         )
         connection.commit()
 
@@ -647,6 +842,33 @@ def add_debug_mark(
         )
 
     return mark_id
+
+
+def debug_marks(limit: int | None = None) -> list[sqlite3.Row]:
+    query = """
+        SELECT
+            id,
+            marked_at,
+            context_type,
+            context_id,
+            screenshot_path,
+            note,
+            created_at
+        FROM debug_marks
+        ORDER BY id
+    """
+    parameters: tuple[Any, ...] = ()
+    if limit is not None:
+        query += " LIMIT ?"
+        parameters = (limit,)
+    with connect() as connection:
+        return list(connection.execute(query, parameters))
+
+
+def delete_debug_mark(mark_id: int) -> None:
+    with connect() as connection:
+        connection.execute("DELETE FROM debug_marks WHERE id = ?", (mark_id,))
+        connection.commit()
 
 
 def debug_mark_count() -> int:
@@ -1008,6 +1230,7 @@ def match_players(match_id: int) -> list[dict[str, Any]]:
     for row in rows:
         player = dict(row)
         player.update(player_history(str(row["player_name"])))
+        player["match_id"] = match_id
         player["team"] = row["team"]
         player["hero_slug"] = row["hero_slug"]
         player["hero_name"] = row["hero_name"]
@@ -1155,6 +1378,86 @@ def opening_scan_players(scan_id: int) -> list[dict[str, Any]]:
         player["slot_index"] = row["slot_index"]
         players.append(attach_player_note(player))
     return players
+
+
+def latest_opening_scan_roster(
+    *,
+    captured_at: str,
+    game_mode: str,
+    team_size: int | None,
+    max_age_minutes: int = 45,
+) -> dict[str, Any] | None:
+    try:
+        match_time = datetime.fromisoformat(captured_at)
+    except ValueError:
+        return None
+    if match_time.tzinfo is None:
+        match_time = match_time.replace(tzinfo=timezone.utc)
+
+    parameters: list[Any] = [game_mode]
+    team_clause = ""
+    if team_size is not None:
+        team_clause = "AND team_size = ?"
+        parameters.append(team_size)
+
+    with connect() as connection:
+        scan_rows = connection.execute(
+            f"""
+            SELECT
+                id,
+                captured_at,
+                screenshot_path,
+                game_mode,
+                team_size,
+                scan_status
+            FROM opening_scans
+            WHERE game_mode = ?
+              {team_clause}
+              AND scan_status IN ('ok', 'name_check', 'ocr_partial')
+            ORDER BY id DESC
+            LIMIT 30
+            """,
+            parameters,
+        ).fetchall()
+
+        for scan in scan_rows:
+            try:
+                scan_time = datetime.fromisoformat(str(scan["captured_at"]))
+            except ValueError:
+                continue
+            if scan_time.tzinfo is None:
+                scan_time = scan_time.replace(tzinfo=timezone.utc)
+            if scan_time > match_time:
+                continue
+            if match_time - scan_time > timedelta(minutes=max_age_minutes):
+                continue
+
+            players = list(
+                connection.execute(
+                    """
+                    SELECT
+                        team,
+                        slot_index,
+                        player_name
+                    FROM opening_scan_players
+                    WHERE scan_id = ?
+                      AND player_name IS NOT NULL
+                      AND trim(player_name) <> ''
+                    ORDER BY CASE team WHEN 'blue' THEN 0 WHEN 'red' THEN 1 ELSE 2 END, slot_index
+                    """,
+                    (scan["id"],),
+                )
+            )
+            if players:
+                return {
+                    "id": scan["id"],
+                    "captured_at": scan["captured_at"],
+                    "screenshot_path": scan["screenshot_path"],
+                    "scan_status": scan["scan_status"],
+                    "players": players,
+                }
+
+    return None
 
 
 def latest_opening_scans(limit: int = 10) -> list[sqlite3.Row]:

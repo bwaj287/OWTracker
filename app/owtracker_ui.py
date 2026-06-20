@@ -26,8 +26,11 @@ from database import (
     player_history,
     player_recent_matches,
     set_player_note,
+    update_match_player_hero,
     update_match_result,
 )
+from hero_recognition import load_hero_manifest
+from marked_ocr_repair import repair_all_debug_marks
 from opening_scan import process_opening_scan
 from scoreboard_ocr import ocr_engine
 from owtracker_hotkey import (
@@ -64,24 +67,83 @@ EQUALS_RESULT_KEYS = {
 BASE_DIR = Path(__file__).resolve().parents[1]
 BALL_ICON_PATH = BASE_DIR / "data" / "official_heroes" / "portraits" / "wrecking-ball.png"
 PERFORMANCE_LOG_PATH = BASE_DIR / "data" / "performance_log.jsonl"
-HERO_STICKER_SLUGS = ("wrecking-ball", "kiriko", "reinhardt", "juno", "sierra", "emre")
+HERO_STICKER_SLUGS = ("wrecking-ball", "tracer", "reinhardt", "juno", "kiriko")
 
 COLORS = {
-    "bg": "#0b111a",
-    "panel": "#121b27",
-    "panel_2": "#172230",
-    "panel_3": "#1d2b3b",
-    "panel_4": "#223448",
-    "line": "#2b3d52",
-    "text": "#f3f7fb",
-    "muted": "#9db4ce",
-    "muted_2": "#c2d5ea",
+    "bg": "#050b13",
+    "panel": "#0d1724",
+    "panel_2": "#132033",
+    "panel_3": "#1a3048",
+    "panel_4": "#29445f",
+    "line": "#34506b",
+    "text": "#f5f8fc",
+    "muted": "#9cb4cc",
+    "muted_2": "#d2e4f6",
     "blue": "#00a8e8",
-    "blue_dark": "#075f8c",
+    "blue_dark": "#086b9d",
     "orange": "#f99e1a",
     "orange_dark": "#965c10",
     "red": "#e55645",
     "green": "#31c27c",
+}
+
+BUTTON_STYLES = {
+    "primary": {
+        "bg": COLORS["orange"],
+        "hover": "#ffb343",
+        "pressed": COLORS["orange_dark"],
+        "fg": "#06111c",
+        "border": "#ffc46b",
+    },
+    "scan": {
+        "bg": COLORS["blue"],
+        "hover": "#2fc6ff",
+        "pressed": COLORS["blue_dark"],
+        "fg": "#06111c",
+        "border": "#7bdcff",
+    },
+    "success": {
+        "bg": COLORS["green"],
+        "hover": "#4fdc98",
+        "pressed": "#1e8a59",
+        "fg": "#06110c",
+        "border": "#7ff0ba",
+    },
+    "danger": {
+        "bg": COLORS["red"],
+        "hover": "#ff725f",
+        "pressed": "#9e3329",
+        "fg": "#ffffff",
+        "border": "#ff9588",
+    },
+    "warning": {
+        "bg": COLORS["orange_dark"],
+        "hover": COLORS["orange"],
+        "pressed": "#6f4309",
+        "fg": "#ffffff",
+        "border": "#c98022",
+    },
+    "selected": {
+        "bg": COLORS["blue_dark"],
+        "hover": COLORS["blue"],
+        "pressed": "#064f76",
+        "fg": "#ffffff",
+        "border": COLORS["blue"],
+    },
+    "secondary": {
+        "bg": COLORS["panel_3"],
+        "hover": "#254563",
+        "pressed": COLORS["blue_dark"],
+        "fg": COLORS["text"],
+        "border": COLORS["line"],
+    },
+    "ghost": {
+        "bg": COLORS["panel_4"],
+        "hover": "#365774",
+        "pressed": COLORS["panel_3"],
+        "fg": COLORS["muted_2"],
+        "border": "#456582",
+    },
 }
 
 TEAM_LABELS = {
@@ -92,33 +154,52 @@ TEAM_LABELS = {
 }
 
 TOTAL_SCOPE_LABELS = {
+    "day": "Daily",
+    "24h": "24H",
     "week": "Week",
     "month": "Month",
     "total": "Total",
 }
 
 PLAYER_NOTE_LABELS = {
-    "thrower": ("摆", "摆子"),
-    "toxic": ("臭", "嘴臭"),
-    "smurf": ("鱼", "炸鱼"),
+    "thrower": ("\u9001", "\u9001"),
+    "toxic": ("\u81ed", "\u5634\u81ed"),
+    "smurf": ("\u70b8", "\u70b8"),
+    "bad": ("\u83dc", "\u83dc\u903c"),
 }
 
 PLAYER_COLUMNS = (
-    ("note", "Mark", 0.05, 58),
-    ("team", "Side", 0.07, 72),
-    ("player", "Player", 0.12, 120),
-    ("hero", "Hero", 0.09, 96),
-    ("matches", "Seen", 0.09, 88),
-    ("total_wr", "Total WR", 0.08, 82),
-    ("teammate_wld", "Teammate W-D-L", 0.12, 118),
-    ("teammate_wr", "Teammate WR", 0.09, 90),
-    ("opponent_wld", "Opponent W-D-L", 0.12, 118),
-    ("opponent_wr", "Opponent WR", 0.09, 90),
-    ("avg_kad", "Avg K/A/D", 0.11, 108),
-    ("kda", "KDA", 0.05, 58),
-    ("kd", "K/D", 0.05, 54),
-    ("match_kad", "This Match K/A/D", 0.10, 120),
+    ("note", "Mark", 0.04, 48),
+    ("team", "Side", 0.055, 62),
+    ("player", "Player", 0.132, 126),
+    ("hero", "Hero", 0.125, 118),
+    ("matches", "Seen", 0.075, 78),
+    ("total_wr", "Total WR", 0.075, 76),
+    ("teammate_wld", "Team WDL", 0.09, 92),
+    ("teammate_wr", "Team WR", 0.075, 78),
+    ("opponent_wld", "Opp WDL", 0.09, 92),
+    ("opponent_wr", "Opp WR", 0.075, 78),
+    ("avg_kad", "Avg K/A/D", 0.105, 104),
+    ("kda", "KDA", 0.045, 56),
+    ("kd", "K/D", 0.045, 54),
+    ("match_kad", "Match K/A/D", 0.09, 110),
 )
+
+PLAYER_COLUMN_ANCHORS = {
+    "note": "center",
+    "team": "center",
+    "matches": "center",
+    "total_wr": "center",
+    "teammate_wld": "center",
+    "teammate_wr": "center",
+    "opponent_wld": "center",
+    "opponent_wr": "center",
+    "avg_kad": "center",
+    "kda": "center",
+    "kd": "center",
+    "match_kad": "center",
+}
+
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -167,6 +248,7 @@ class OWTrackerUI:
         self.player_row_sort_values: dict[str, dict[str, object]] = {}
         self.player_row_players: dict[str, dict[str, object]] = {}
         self.selected_player_name: str | None = None
+        self.selected_player_context: dict[str, object] | None = None
         self.sort_column: str | None = None
         self.sort_descending = True
         self.auto_history_sort_active = False
@@ -181,15 +263,23 @@ class OWTrackerUI:
         self.recent_match_items: list[dict[str, object]] = []
         self.recent_scan_items: list[dict[str, object]] = []
         self.main_pane: tk.PanedWindow | None = None
+        self.hero_options: list[dict[str, str]] = []
+        self.hero_deck_photos: dict[str, ImageTk.PhotoImage] = {}
+        self.hero_deck_items: dict[int, str] = {}
+        self.selected_hero_slug: str | None = None
+        self.drag_hero_slug: str | None = None
+        self.drag_start_xy: tuple[int, int] | None = None
+        self.drag_feedback: tk.Toplevel | None = None
 
         self.root.title("OWTracker")
         self.root.geometry("1410x1120")
         self.root.minsize(1000, 760)
         self.root.configure(bg=COLORS["bg"])
         self.app_icon_photo = self.load_ball_photo((48, 48))
-        self.header_icon_photo = self.load_ball_photo((58, 58))
-        self.header_strip_photo = self.load_hero_strip_photo((220, 48))
-        self.hero_strip_photo = self.load_hero_strip_photo((470, 56))
+        self.header_icon_photo = self.load_ball_photo((62, 62))
+        self.header_strip_photo = None
+        self.hero_strip_photo = self.load_hero_strip_photo((440, 52))
+        self.load_hero_options()
         if self.app_icon_photo is not None:
             self.root.iconphoto(True, self.app_icon_photo)
 
@@ -200,12 +290,13 @@ class OWTrackerUI:
         self.last_action_var = tk.StringVar(value="Last action: none")
         self.performance_var = tk.StringVar(value="Last - perf: waiting for scan")
         self.mark_status_var = tk.StringVar(value="Debug marks: 0")
+        self.mark_badge_var = tk.StringVar(value="0")
         self.match_title_var = tk.StringVar(value="Loading latest match...")
         self.match_meta_var = tk.StringVar(value="Matches: loading...")
         self.preview_title_var = tk.StringVar(value="Screenshot check")
         self.review_summary_var = tk.StringVar(value="Select a match or capture to review.")
         self.preview_path_var = tk.StringVar(value="No screenshot selected.")
-        self.player_screenshot_nav_var = tk.StringVar(value="Click a player row in Week/Month/Total to preview their matches.")
+        self.player_screenshot_nav_var = tk.StringVar(value="Click a player row in Daily/24H/Week/Month/Total to preview their matches.")
         self.player_hint_var = tk.StringVar(
             value="blue = teammate, red = opponent. Teammate and opponent win rates are tracked separately."
         )
@@ -229,10 +320,22 @@ class OWTrackerUI:
         if not BALL_ICON_PATH.exists():
             return None
         try:
+            portrait_size = max(18, min(size) - 10)
             image = Image.open(BALL_ICON_PATH).convert("RGBA")
-            image = ImageOps.contain(image, size, Image.Resampling.LANCZOS)
+            image = ImageOps.fit(image, (portrait_size, portrait_size), Image.Resampling.LANCZOS)
             canvas = Image.new("RGBA", size, (0, 0, 0, 0))
-            canvas.alpha_composite(image, ((size[0] - image.width) // 2, (size[1] - image.height) // 2))
+            draw = ImageDraw.Draw(canvas)
+            shadow_box = (4, 5, size[0] - 3, size[1] - 2)
+            badge_box = (2, 1, size[0] - 5, size[1] - 6)
+            draw.ellipse(shadow_box, fill=(0, 0, 0, 90))
+            draw.ellipse(badge_box, fill=(13, 24, 37, 255), outline=(249, 158, 26, 235), width=2)
+            draw.arc(badge_box, 210, 322, fill=(0, 168, 232, 245), width=3)
+            draw.arc(badge_box, 35, 126, fill=(245, 248, 252, 180), width=2)
+            mask = Image.new("L", image.size, 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, image.width - 1, image.height - 1), fill=255)
+            x = (size[0] - image.width) // 2
+            y = (size[1] - image.height) // 2 - 1
+            canvas.paste(image, (x, y), mask)
             return ImageTk.PhotoImage(canvas)
         except Exception:
             return None
@@ -244,19 +347,19 @@ class OWTrackerUI:
             draw = ImageDraw.Draw(canvas)
             draw.rounded_rectangle(
                 (0, 0, size[0] - 1, size[1] - 1),
-                radius=14,
-                fill=(9, 17, 28, 225),
-                outline=(249, 158, 26, 170),
-                width=2,
+                radius=18,
+                fill=(9, 18, 29, 210),
+                outline=(49, 70, 93, 220),
+                width=1,
             )
             draw.polygon(
-                [(size[0] - 160, 0), (size[0], 0), (size[0], size[1]), (size[0] - 100, size[1])],
-                fill=(0, 168, 232, 34),
+                [(size[0] - 170, 0), (size[0], 0), (size[0], size[1]), (size[0] - 112, size[1])],
+                fill=(0, 168, 232, 26),
             )
-            draw.line((16, size[1] - 7, size[0] - 16, size[1] - 7), fill=(249, 158, 26, 120), width=2)
+            draw.line((16, size[1] - 6, size[0] - 16, size[1] - 6), fill=(249, 158, 26, 150), width=2)
 
-            portrait_size = max(34, min(46, size[1] - 12))
-            gap = 8
+            portrait_size = max(30, min(40, size[1] - 14))
+            gap = 7
             x = 12
             for slug in HERO_STICKER_SLUGS:
                 path = portraits_dir / f"{slug}.png"
@@ -264,26 +367,315 @@ class OWTrackerUI:
                     continue
                 portrait = Image.open(path).convert("RGBA")
                 portrait = ImageOps.fit(portrait, (portrait_size, portrait_size), Image.Resampling.LANCZOS)
-                tile = Image.new("RGBA", (portrait_size + 6, portrait_size + 6), (0, 0, 0, 0))
+                tile = Image.new("RGBA", (portrait_size + 8, portrait_size + 8), (0, 0, 0, 0))
                 tile_draw = ImageDraw.Draw(tile)
-                tile_draw.rounded_rectangle(
-                    (0, 0, tile.width - 1, tile.height - 1),
-                    radius=10,
-                    fill=(18, 27, 39, 245),
-                    outline=(194, 213, 234, 120),
-                    width=1,
-                )
+                tile_draw.ellipse((0, 0, tile.width - 1, tile.height - 1), fill=(14, 25, 38, 245), outline=(199, 218, 238, 135), width=1)
+                tile_draw.arc((1, 1, tile.width - 2, tile.height - 2), 210, 330, fill=(249, 158, 26, 190), width=2)
                 mask = Image.new("L", portrait.size, 0)
-                ImageDraw.Draw(mask).rounded_rectangle((0, 0, portrait_size - 1, portrait_size - 1), radius=8, fill=255)
-                tile.paste(portrait, (3, 3), mask)
+                ImageDraw.Draw(mask).ellipse((0, 0, portrait_size - 1, portrait_size - 1), fill=255)
+                tile.paste(portrait, (4, 4), mask)
                 canvas.alpha_composite(tile, (x, (size[1] - tile.height) // 2))
                 x += tile.width + gap
 
-            draw.text((x + 4, 13), "capture deck", fill=(194, 213, 234, 220))
-            draw.text((x + 4, 30), "verify fast, fix later", fill=(157, 180, 206, 190))
+            draw.text((x + 7, 12), "review deck", fill=(199, 216, 235, 225))
+            draw.text((x + 7, 29), "scan / record / verify", fill=(151, 171, 194, 195))
             return ImageTk.PhotoImage(canvas)
         except Exception:
             return None
+
+    def load_hero_options(self) -> None:
+        heroes = load_hero_manifest()
+        portraits_dir = BASE_DIR / "data" / "official_heroes" / "portraits"
+        self.hero_options = []
+        for hero in heroes.values():
+            portrait_path = portraits_dir / f"{hero.slug}.png"
+            if not portrait_path.exists():
+                continue
+            self.hero_options.append(
+                {
+                    "slug": hero.slug,
+                    "name": hero.name,
+                    "role": hero.role,
+                    "portrait_path": str(portrait_path),
+                }
+            )
+
+    def make_hero_deck_photo(self, slug: str, size: int = 42) -> ImageTk.PhotoImage | None:
+        hero = next((option for option in self.hero_options if option["slug"] == slug), None)
+        if hero is None:
+            return None
+        try:
+            portrait = Image.open(hero["portrait_path"]).convert("RGBA")
+            portrait = ImageOps.fit(portrait, (size, size), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (size + 8, size + 8), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(canvas)
+            draw.ellipse((1, 2, size + 6, size + 7), fill=(0, 0, 0, 115))
+            draw.ellipse((0, 0, size + 5, size + 5), fill=(12, 23, 36, 255), outline=(199, 218, 238, 150), width=1)
+            draw.arc((1, 1, size + 4, size + 4), 210, 332, fill=(249, 158, 26, 210), width=2)
+            mask = Image.new("L", portrait.size, 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+            canvas.paste(portrait, (3, 3), mask)
+            return ImageTk.PhotoImage(canvas)
+        except Exception:
+            return None
+
+    def build_hero_deck(self, parent: tk.Widget) -> None:
+        deck_frame = tk.Frame(parent, bg=COLORS["panel_2"], highlightbackground=COLORS["line"], highlightthickness=1)
+        deck_frame.pack(fill="x", padx=12, pady=(0, 8))
+        header = tk.Frame(deck_frame, bg=COLORS["panel_2"])
+        header.pack(fill="x", padx=9, pady=(6, 0))
+        tk.Label(
+            header,
+            text="HERO DECK",
+            bg=COLORS["panel_2"],
+            fg=COLORS["orange"],
+            font=("Bahnschrift SemiBold", 9),
+            anchor="w",
+        ).pack(side="left")
+        self.hero_deck_hint_var = tk.StringVar(value="drag a hero onto a Match row to fix misses")
+        tk.Label(
+            header,
+            textvariable=self.hero_deck_hint_var,
+            bg=COLORS["panel_2"],
+            fg=COLORS["muted"],
+            font=("Segoe UI", 8),
+            anchor="e",
+        ).pack(side="right")
+
+        canvas_frame = tk.Frame(deck_frame, bg=COLORS["panel_2"])
+        canvas_frame.pack(fill="x", padx=8, pady=(3, 6))
+        self.hero_deck_canvas = tk.Canvas(
+            canvas_frame,
+            height=86,
+            bg="#0b1724",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.hero_deck_canvas.pack(fill="x", expand=True)
+        scrollbar = ttk.Scrollbar(
+            canvas_frame,
+            orient="horizontal",
+            command=self.hero_deck_canvas.xview,
+            style="OW.Horizontal.TScrollbar",
+        )
+        scrollbar.pack(fill="x", pady=(2, 0))
+        self.hero_deck_canvas.configure(xscrollcommand=scrollbar.set)
+        self.hero_deck_canvas.bind("<Configure>", self.handle_hero_deck_configure)
+        self.hero_deck_canvas.bind("<MouseWheel>", self.handle_hero_deck_mousewheel)
+        self.hero_deck_canvas.bind("<ButtonPress-1>", self.start_hero_drag)
+        self.hero_deck_canvas.bind("<B1-Motion>", self.move_hero_drag)
+        self.hero_deck_canvas.bind("<ButtonRelease-1>", self.finish_hero_drag)
+        self.draw_hero_deck()
+
+    def draw_hero_deck(self) -> None:
+        canvas = getattr(self, "hero_deck_canvas", None)
+        if canvas is None:
+            return
+
+        canvas.delete("all")
+        self.hero_deck_items.clear()
+        self.hero_deck_photos.clear()
+        if not self.hero_options:
+            canvas.create_text(
+                12,
+                34,
+                text="No hero portraits found.",
+                anchor="w",
+                fill=COLORS["muted"],
+                font=("Segoe UI", 9),
+            )
+            return
+
+        x = 10
+        tile_width = 82
+        for hero in self.hero_options:
+            slug = hero["slug"]
+            photo = self.make_hero_deck_photo(slug, 46)
+            if photo is None:
+                continue
+            self.hero_deck_photos[slug] = photo
+            selected = slug == self.selected_hero_slug
+            outline = COLORS["orange"] if selected else "#31465d"
+            fill = "#14263a" if selected else "#0d1a29"
+            rect_id = canvas.create_rectangle(
+                x,
+                6,
+                x + tile_width - 5,
+                78,
+                fill=fill,
+                outline=outline,
+                width=2 if selected else 1,
+            )
+            image_id = canvas.create_image(x + 38, 34, image=photo)
+            display_name = hero["name"]
+            if len(display_name) > 10:
+                display_name = display_name[:9] + "..."
+            text_id = canvas.create_text(
+                x + 38,
+                70,
+                text=display_name,
+                fill=COLORS["muted_2"],
+                font=("Segoe UI Semibold", 8),
+            )
+            for item_id in (rect_id, image_id, text_id):
+                self.hero_deck_items[item_id] = slug
+            x += tile_width
+
+        canvas.configure(scrollregion=(0, 0, max(x + 4, canvas.winfo_width()), 86))
+
+    def handle_hero_deck_configure(self, _event: tk.Event) -> None:
+        self.draw_hero_deck()
+
+    def handle_hero_deck_mousewheel(self, event: tk.Event) -> str:
+        canvas = getattr(self, "hero_deck_canvas", None)
+        if canvas is None:
+            return "break"
+        direction = -1 if event.delta > 0 else 1
+        canvas.xview_scroll(direction * 5, "units")
+        return "break"
+
+    def hero_slug_from_deck_event(self, event: tk.Event) -> str | None:
+        canvas = getattr(self, "hero_deck_canvas", None)
+        if canvas is None:
+            return None
+        x = canvas.canvasx(event.x)
+        y = canvas.canvasy(event.y)
+        items = canvas.find_overlapping(x - 2, y - 2, x + 2, y + 2)
+        for item_id in reversed(items):
+            slug = self.hero_deck_items.get(item_id)
+            if slug:
+                return slug
+        closest = canvas.find_closest(x, y)
+        if closest:
+            item_id = int(closest[0])
+            return self.hero_deck_items.get(item_id)
+        return None
+
+    def hero_option(self, slug: str) -> dict[str, str] | None:
+        return next((hero for hero in self.hero_options if hero["slug"] == slug), None)
+
+    def start_hero_drag(self, event: tk.Event) -> None:
+        slug = self.hero_slug_from_deck_event(event)
+        if slug is None:
+            return
+        self.selected_hero_slug = slug
+        self.drag_hero_slug = slug
+        self.drag_start_xy = (event.x_root, event.y_root)
+        self.draw_hero_deck()
+        hero = self.hero_option(slug)
+        if hero:
+            self.hero_deck_hint_var.set(f"selected {hero['name']} | drag onto a Match row")
+
+    def move_hero_drag(self, event: tk.Event) -> None:
+        if not self.drag_hero_slug:
+            return
+        if self.drag_feedback is None:
+            self.show_hero_drag_feedback(event)
+        else:
+            self.drag_feedback.geometry(f"+{event.x_root + 14}+{event.y_root + 14}")
+
+    def show_hero_drag_feedback(self, event: tk.Event) -> None:
+        if not self.drag_hero_slug:
+            return
+        hero = self.hero_option(self.drag_hero_slug)
+        if hero is None:
+            return
+        feedback = tk.Toplevel(self.root)
+        feedback.overrideredirect(True)
+        feedback.attributes("-topmost", True)
+        feedback.attributes("-alpha", 0.90)
+        frame = tk.Frame(feedback, bg=COLORS["panel_3"], highlightbackground=COLORS["orange"], highlightthickness=1)
+        frame.pack()
+        photo = self.hero_deck_photos.get(self.drag_hero_slug) or self.make_hero_deck_photo(self.drag_hero_slug, 36)
+        if photo is not None:
+            label = tk.Label(frame, image=photo, bg=COLORS["panel_3"])
+            label.image = photo
+            label.pack(side="left", padx=(5, 3), pady=4)
+        tk.Label(
+            frame,
+            text=hero["name"],
+            bg=COLORS["panel_3"],
+            fg=COLORS["text"],
+            font=("Bahnschrift SemiBold", 10),
+        ).pack(side="left", padx=(2, 8), pady=6)
+        feedback.geometry(f"+{event.x_root + 14}+{event.y_root + 14}")
+        self.drag_feedback = feedback
+
+    def finish_hero_drag(self, event: tk.Event) -> None:
+        slug = self.drag_hero_slug
+        self.drag_hero_slug = None
+        self.drag_start_xy = None
+        if self.drag_feedback is not None:
+            try:
+                self.drag_feedback.destroy()
+            except tk.TclError:
+                pass
+            self.drag_feedback = None
+        if slug is None:
+            return
+        self.apply_dragged_hero_to_player(event, slug)
+
+    def apply_dragged_hero_to_player(self, event: tk.Event, slug: str) -> None:
+        hero = self.hero_option(slug)
+        if hero is None:
+            return
+        if self.view_mode != "match" or self.current_match_id is None:
+            self.hero_deck_hint_var.set(f"{hero['name']} selected | open Latest/Previous match before applying")
+            self.log(f"Hero drag skipped: {hero['name']} can only be applied to a concrete match view.")
+            return
+
+        tree_x = event.x_root - self.player_tree.winfo_rootx()
+        tree_y = event.y_root - self.player_tree.winfo_rooty()
+        if tree_x < 0 or tree_y < 0 or tree_x > self.player_tree.winfo_width() or tree_y > self.player_tree.winfo_height():
+            self.hero_deck_hint_var.set(f"{hero['name']} selected | drop on a player row")
+            return
+
+        item_id = self.player_tree.identify_row(tree_y)
+        if not item_id:
+            self.hero_deck_hint_var.set(f"{hero['name']} selected | drop on a player row")
+            return
+        player = self.player_row_players.get(item_id)
+        if not player:
+            return
+        team = str(player.get("team") or "").strip().lower()
+        try:
+            slot_index = int(player.get("slot_index") or 0)
+        except (TypeError, ValueError):
+            slot_index = 0
+        if team not in ("blue", "red") or slot_index <= 0:
+            self.log("Hero drag skipped: selected row has no match slot.")
+            return
+
+        match_id = int(self.current_match_id)
+        old_hero = str(player.get("match_hero_name") or player.get("hero_name") or "").strip() or "None"
+        update_match_player_hero(
+            match_id=match_id,
+            team=team,
+            slot_index=slot_index,
+            hero_slug=hero["slug"],
+            hero_name=hero["name"],
+            hero_confidence=1.0,
+        )
+        player_name = str(player.get("player_name") or f"{team} {slot_index}")
+        mark_note = (
+            "Manual hero correction from hero deck: "
+            f"match #{match_id} {team}{slot_index} {player_name} {old_hero} -> {hero['name']}."
+        )
+        if self.current_screenshot_path:
+            mark_id = add_debug_mark(
+                context_type="match",
+                context_id=match_id,
+                screenshot_path=self.current_screenshot_path,
+                note=mark_note,
+            )
+            self.log(f"Debug mark #{mark_id} saved for manual hero correction.")
+            self.refresh_mark_status()
+        self.log(f"Hero fixed: match #{match_id} {team}{slot_index} {player_name} -> {hero['name']}.")
+        self.status_var.set(f"Hero fixed: {player_name} -> {hero['name']}")
+        self.hero_deck_hint_var.set(f"applied {hero['name']} to {player_name}")
+        self.refresh_data()
+        self.show_match_by_id(match_id)
 
     def crop_screenshot_for_preview(self, image: Image.Image) -> Image.Image:
         width, height = image.size
@@ -311,12 +703,98 @@ class OWTrackerUI:
 
     def total_scope_start(self, scope: str) -> str | None:
         now = datetime.now().astimezone()
+        if scope == "day":
+            return now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        if scope == "24h":
+            return (now - timedelta(hours=24)).isoformat()
         if scope == "week":
             start = now - timedelta(days=now.weekday())
             return start.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         if scope == "month":
             return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
         return None
+
+    def button_variant_for_text(self, text: str) -> str:
+        normalized = text.strip().lower()
+        if normalized == "w":
+            return "success"
+        if normalized == "l":
+            return "danger"
+        if "mark wrong" in normalized:
+            return "warning"
+        if "clear" in normalized:
+            return "ghost"
+        if "auto ocr" in normalized or normalized == "latest":
+            return "selected"
+        if "open full" in normalized or "prev" in normalized or "next" in normalized:
+            return "secondary"
+        if normalized in {"daily", "24h", "week", "month", "total", "d"}:
+            return "secondary"
+        return "secondary"
+
+    def style_button(self, button: tk.Button, variant: str = "secondary") -> None:
+        style = BUTTON_STYLES.get(variant, BUTTON_STYLES["secondary"])
+        current_state = str(button.cget("state"))
+        button.configure(
+            bg=style["bg"],
+            fg=style["fg"],
+            activebackground=style["pressed"],
+            activeforeground="#ffffff",
+            disabledforeground=COLORS["muted"],
+            relief="flat",
+            overrelief="flat",
+            bd=0,
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=style["border"],
+            highlightcolor=style["hover"],
+            padx=10,
+            pady=5,
+            cursor="hand2" if current_state != "disabled" else "arrow",
+        )
+        current_font = str(button.cget("font") or "")
+        if not current_font or current_font == "TkDefaultFont":
+            button.configure(font=("Bahnschrift SemiBold", 10))
+
+        def is_disabled() -> bool:
+            return str(button.cget("state")) == "disabled"
+
+        def on_enter(_event: tk.Event) -> None:
+            if is_disabled():
+                return
+            button._ow_return_bg = button.cget("bg")  # type: ignore[attr-defined]
+            button._ow_return_highlight = button.cget("highlightbackground")  # type: ignore[attr-defined]
+            button._ow_return_relief = button.cget("relief")  # type: ignore[attr-defined]
+            button.configure(bg=style["hover"], highlightbackground=style["hover"])
+
+        def on_leave(_event: tk.Event) -> None:
+            return_bg = getattr(button, "_ow_return_bg", style["bg"])
+            return_highlight = getattr(button, "_ow_return_highlight", style["border"])
+            return_relief = getattr(button, "_ow_return_relief", "flat")
+            button.configure(bg=return_bg, highlightbackground=return_highlight, relief=return_relief)
+
+        def on_press(_event: tk.Event) -> None:
+            if is_disabled():
+                return
+            button.configure(bg=style["pressed"], relief="sunken")
+
+        def on_release(_event: tk.Event) -> None:
+            if is_disabled():
+                return
+            return_relief = getattr(button, "_ow_return_relief", "flat")
+            button.configure(bg=style["hover"], relief=return_relief)
+
+        button.bind("<Enter>", on_enter, add="+")
+        button.bind("<Leave>", on_leave, add="+")
+        button.bind("<ButtonPress-1>", on_press, add="+")
+        button.bind("<ButtonRelease-1>", on_release, add="+")
+
+    def polish_buttons(self, parent: tk.Widget | None = None) -> None:
+        root = parent or self.root
+        for child in root.winfo_children():
+            if isinstance(child, tk.Button):
+                self.style_button(child, self.button_variant_for_text(str(child.cget("text"))))
+            self.polish_buttons(child)
 
     def build_result_controls(self, parent: tk.Widget) -> None:
         self.result_row = tk.Frame(parent, bg=COLORS["panel_2"], highlightbackground=COLORS["line"], highlightthickness=1)
@@ -368,25 +846,56 @@ class OWTrackerUI:
         style.theme_use("clam")
         style.configure(
             "Treeview",
-            rowheight=32,
-            font=("Segoe UI", 10),
-            background="#0d1723",
-            foreground="#dbe8f6",
-            fieldbackground="#0d1723",
+            rowheight=34,
+            font=("Bahnschrift", 11),
+            background="#0a1522",
+            foreground="#eef6ff",
+            fieldbackground="#0a1420",
             borderwidth=0,
+            relief="flat",
         )
         style.configure(
             "Treeview.Heading",
             font=("Bahnschrift SemiBold", 10),
-            background=COLORS["panel_4"],
+            background="#263c54",
             foreground=COLORS["text"],
+            bordercolor=COLORS["line"],
+            lightcolor=COLORS["line"],
+            darkcolor=COLORS["bg"],
+            padding=(8, 9),
             relief="flat",
         )
         style.map(
             "Treeview",
-            background=[("selected", "#1f5f88")],
+            background=[("selected", "#0d6fa8")],
             foreground=[("selected", "#ffffff")],
         )
+        style.map(
+            "Treeview.Heading",
+            background=[("active", COLORS["blue_dark"])],
+            foreground=[("active", "#ffffff")],
+        )
+        for scrollbar_style, width in (
+            ("OW.Vertical.TScrollbar", 12),
+            ("OW.Horizontal.TScrollbar", 12),
+        ):
+            style.configure(
+                scrollbar_style,
+                gripcount=0,
+                background=COLORS["panel_4"],
+                darkcolor=COLORS["panel_4"],
+                lightcolor=COLORS["panel_4"],
+                troughcolor=COLORS["bg"],
+                bordercolor=COLORS["bg"],
+                arrowcolor=COLORS["muted_2"],
+                relief="flat",
+                width=width,
+            )
+            style.map(
+                scrollbar_style,
+                background=[("active", COLORS["blue_dark"])],
+                arrowcolor=[("active", "#ffffff")],
+            )
 
         header = tk.Frame(self.root, bg=COLORS["panel"], height=96, highlightbackground=COLORS["orange"], highlightthickness=0)
         header.pack(fill="x")
@@ -428,16 +937,34 @@ class OWTrackerUI:
             ("-", "SCAN LOBBY", COLORS["blue"]),
             ("= / =W / =D / =L", "RECORD SCOREBOARD", COLORS["orange"]),
         ]:
-            badge = tk.Label(
+            chip = tk.Frame(
                 hotkey_group,
-                text=f" {label}  {text} ",
+                bg=color,
+                highlightbackground=color,
+                highlightthickness=1,
+                bd=0,
+            )
+            chip.pack(side="left", padx=5)
+            key_badge = tk.Label(
+                chip,
+                text=f" {label} ",
+                bg="#07111c",
+                fg=color,
+                font=("Bahnschrift SemiBold", 10),
+                padx=8,
+                pady=6,
+            )
+            key_badge.pack(side="left")
+            action_badge = tk.Label(
+                chip,
+                text=f" {text} ",
                 bg=color,
                 fg="#07111c",
                 font=("Bahnschrift SemiBold", 10),
-                padx=7,
-                pady=5,
+                padx=8,
+                pady=6,
             )
-            badge.pack(side="left", padx=5)
+            action_badge.pack(side="left")
 
         if self.header_strip_photo is not None:
             sticker_strip = tk.Label(header, image=self.header_strip_photo, bg=COLORS["panel"], bd=0)
@@ -480,7 +1007,7 @@ class OWTrackerUI:
         nav_row = tk.Frame(match_panel, bg=COLORS["panel"])
         nav_row.pack(fill="x", padx=10, pady=(0, 6))
 
-        for scope, text in (("week", "Week"), ("month", "Month"), ("total", "Total")):
+        for scope, text in (("day", "Daily"), ("24h", "24H"), ("week", "Week"), ("month", "Month"), ("total", "Total")):
             button = tk.Button(
                 nav_row,
                 text=text,
@@ -573,7 +1100,10 @@ class OWTrackerUI:
             anchor="e",
         ).pack(side="right")
 
-        tree_frame = tk.Frame(left, bg="#0f1823", highlightbackground=COLORS["line"], highlightthickness=1)
+        tree_shell = tk.Frame(left, bg=COLORS["line"], highlightbackground="#0f2a40", highlightthickness=1)
+        tree_shell.pack(fill="both", expand=True)
+        tk.Frame(tree_shell, bg=COLORS["blue"], height=2).pack(fill="x")
+        tree_frame = tk.Frame(tree_shell, bg=COLORS["bg"])
         tree_frame.pack(fill="both", expand=True)
 
         self.player_tree = ttk.Treeview(
@@ -588,15 +1118,34 @@ class OWTrackerUI:
                 text=title_text,
                 command=lambda selected=column: self.sort_player_tree(selected),
             )
-            self.player_tree.column(column, width=min_width, minwidth=min_width, anchor="w", stretch=True)
-        self.player_tree.tag_configure("placeholder", foreground="#8090a6")
-        self.player_tree.tag_configure("blue", foreground="#9ccfff")
-        self.player_tree.tag_configure("red", foreground="#ffafa8")
+            self.player_tree.column(
+                column,
+                width=min_width,
+                minwidth=min_width,
+                anchor=PLAYER_COLUMN_ANCHORS.get(column, "w"),
+                stretch=True,
+            )
+        self.player_tree.tag_configure("placeholder", foreground="#8090a6", background="#0a1420")
+        self.player_tree.tag_configure("odd", background="#091624")
+        self.player_tree.tag_configure("even", background="#0f2032")
+        self.player_tree.tag_configure("blue", foreground="#b8e7ff")
+        self.player_tree.tag_configure("red", foreground="#ffc1b8")
+        self.player_tree.tag_configure("missing_hero", foreground="#ffd58a", background="#261b0b")
         self.player_tree.bind("<Configure>", self.resize_player_columns)
         self.player_tree.bind("<ButtonRelease-1>", self.handle_player_row_click)
 
-        scrollbar_y = ttk.Scrollbar(tree_frame, orient="vertical", command=self.player_tree.yview)
-        scrollbar_x = ttk.Scrollbar(tree_frame, orient="horizontal", command=self.player_tree.xview)
+        scrollbar_y = ttk.Scrollbar(
+            tree_frame,
+            orient="vertical",
+            command=self.player_tree.yview,
+            style="OW.Vertical.TScrollbar",
+        )
+        scrollbar_x = ttk.Scrollbar(
+            tree_frame,
+            orient="horizontal",
+            command=self.player_tree.xview,
+            style="OW.Horizontal.TScrollbar",
+        )
         self.player_tree.configure(yscrollcommand=scrollbar_y.set, xscrollcommand=scrollbar_x.set)
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
@@ -734,10 +1283,7 @@ class OWTrackerUI:
             justify="left",
         ).pack(fill="x", padx=12, pady=(0, 6))
 
-        if self.hero_strip_photo is not None:
-            tk.Label(review_card, image=self.hero_strip_photo, bg=COLORS["panel"], bd=0).pack(
-                fill="x", padx=12, pady=(0, 8)
-            )
+        self.build_hero_deck(review_card)
 
         self.build_result_controls(review_card)
 
@@ -819,8 +1365,11 @@ class OWTrackerUI:
         )
         self.open_preview_button.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
+        mark_button_frame = tk.Frame(preview_actions, bg=COLORS["panel"])
+        mark_button_frame.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
         self.mark_debug_button = tk.Button(
-            preview_actions,
+            mark_button_frame,
             text="Mark wrong",
             command=self.mark_current_screenshot,
             bg=COLORS["orange_dark"],
@@ -830,7 +1379,17 @@ class OWTrackerUI:
             relief="flat",
             state="disabled",
         )
-        self.mark_debug_button.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.mark_debug_button.pack(fill="x")
+        self.mark_badge_label = tk.Label(
+            mark_button_frame,
+            textvariable=self.mark_badge_var,
+            bg=COLORS["red"],
+            fg="#ffffff",
+            font=("Bahnschrift SemiBold", 8),
+            width=3,
+            relief="flat",
+        )
+        self.mark_badge_label.place(relx=1.0, rely=0.0, x=-3, y=-7, anchor="ne")
 
         self.clear_marks_button = tk.Button(
             preview_actions,
@@ -844,9 +1403,21 @@ class OWTrackerUI:
         )
         self.clear_marks_button.pack(side="left", fill="x", expand=True, padx=(8, 0))
 
+        self.auto_ocr_marks_button = tk.Button(
+            review_card,
+            text="Auto OCR selected names",
+            command=self.run_marked_name_repair,
+            bg=COLORS["blue_dark"],
+            fg=COLORS["text"],
+            activebackground=COLORS["blue"],
+            activeforeground="#ffffff",
+            relief="flat",
+        )
+        self.auto_ocr_marks_button.pack(fill="x", padx=12, pady=(8, 0))
+
         tk.Label(
             review_card,
-            text="If OCR/hero/result looks wrong, press Mark wrong. We'll debug from that saved mark.",
+            text="In-game: press Mark wrong only. Out of game: press Auto OCR marked names for slow repair.",
             bg=COLORS["panel"],
             fg=COLORS["muted"],
             font=("Segoe UI", 9),
@@ -888,12 +1459,16 @@ class OWTrackerUI:
         ).pack(fill="x")
         self.recent_match_list = tk.Listbox(
             match_recent_col,
-            bg="#0f1823",
-            fg="#d6e2f0",
-            selectbackground=COLORS["blue_dark"],
+            bg="#081321",
+            fg="#e7f2ff",
+            selectbackground="#0d6fa8",
+            selectforeground="#ffffff",
             relief="flat",
-            font=("Segoe UI", 9),
+            font=("Bahnschrift", 10),
             height=7,
+            activestyle="none",
+            highlightthickness=1,
+            highlightbackground=COLORS["line"],
         )
         self.recent_match_list.pack(fill="x", pady=(4, 0))
         self.recent_match_list.bind("<<ListboxSelect>>", self.handle_recent_match_select)
@@ -908,12 +1483,16 @@ class OWTrackerUI:
         ).pack(fill="x")
         self.recent_scan_list = tk.Listbox(
             scan_recent_col,
-            bg="#0f1823",
-            fg="#d6e2f0",
-            selectbackground=COLORS["blue_dark"],
+            bg="#081321",
+            fg="#e7f2ff",
+            selectbackground="#0d6fa8",
+            selectforeground="#ffffff",
             relief="flat",
-            font=("Segoe UI", 9),
+            font=("Bahnschrift", 10),
             height=7,
+            activestyle="none",
+            highlightthickness=1,
+            highlightbackground=COLORS["line"],
         )
         self.recent_scan_list.pack(fill="x", pady=(4, 0))
         self.recent_scan_list.bind("<<ListboxSelect>>", self.handle_recent_scan_select)
@@ -937,6 +1516,7 @@ class OWTrackerUI:
         tk.Label(footer, textvariable=self.mark_status_var, bg=COLORS["panel"], fg=COLORS["muted"], anchor="w").pack(
             fill="x", padx=18
         )
+        self.polish_buttons()
 
     def install_keyboard_hook(self) -> None:
         def callback(n_code: int, w_param: int, l_param: int) -> int:
@@ -1217,6 +1797,8 @@ class OWTrackerUI:
                     perf_line = self.format_performance_line(perf)
                     self.performance_var.set(perf_line)
                     self.log(perf_line)
+                if getattr(result, "scan_message", ""):
+                    self.log(f"- scan #{result.scan_id}: {result.scan_message}")
                 self.show_opening_result(result)
                 self.refresh_data()
             elif event_name == "error":
@@ -1226,6 +1808,8 @@ class OWTrackerUI:
                 self.log(f"OCR warmup ready in {float(payload):.1f}s. First - scan should be faster now.")
             elif event_name == "ocr_warm_error":
                 self.log(f"OCR warmup skipped: {payload}")
+            elif event_name == "marked_ocr_done":
+                self.handle_marked_ocr_done(payload)
 
         self.root.after(120, self.poll_worker_events)
 
@@ -1257,13 +1841,21 @@ class OWTrackerUI:
     def show_player_rows(self, players: list[object], source: str, *, view_mode: str) -> None:
         self.clear_player_tree()
         self.selected_player_name = None
+        self.selected_player_context = None
         self.update_player_note_controls(None)
         self.view_mode = view_mode
-        for player in players:
+        for index, player in enumerate(players):
             player_dict = dict(player) if isinstance(player, dict) else {}
             team = str(self.player_value(player, "team", "unknown") or "unknown")
             tag = team if team in ("blue", "red") else ""
-            item_id = self.player_tree.insert("", "end", values=self.format_player_values(player), tags=(tag,))
+            stripe = "even" if index % 2 == 0 else "odd"
+            missing_hero = view_mode == "match" and not self.player_value(player, "match_hero_name")
+            item_id = self.player_tree.insert(
+                "",
+                "end",
+                values=self.format_player_values(player),
+                tags=tuple(item_tag for item_tag in (stripe, tag, "missing_hero" if missing_hero else "") if item_tag),
+            )
             self.player_row_sort_values[item_id] = self.player_sort_values(player)
             self.player_row_players[item_id] = player_dict
         self.has_player_rows = bool(players)
@@ -1283,6 +1875,7 @@ class OWTrackerUI:
         )
         self.has_player_rows = False
         self.selected_player_name = None
+        self.selected_player_context = None
         self.update_player_note_controls(None)
         self.player_hint_var.set("blue = teammate, red = opponent. Press - in Overwatch to query the current lobby.")
 
@@ -1296,7 +1889,7 @@ class OWTrackerUI:
         count = len(self.player_screenshot_matches)
         has_buttons = hasattr(self, "player_shot_previous_button") and hasattr(self, "player_shot_next_button")
         if count <= 0:
-            self.player_screenshot_nav_var.set("Click a player row in Week/Month/Total to preview their matches.")
+            self.player_screenshot_nav_var.set("Click a match/history player row to preview their stored screenshots.")
             if has_buttons:
                 self.player_shot_previous_button.configure(state="disabled")
                 self.player_shot_next_button.configure(state="disabled")
@@ -1308,13 +1901,13 @@ class OWTrackerUI:
         )
         if has_buttons:
             self.player_shot_previous_button.configure(
-                state="normal" if self.player_screenshot_index > 0 else "disabled"
-            )
-            self.player_shot_next_button.configure(
                 state="normal" if self.player_screenshot_index < count - 1 else "disabled"
             )
+            self.player_shot_next_button.configure(
+                state="normal" if self.player_screenshot_index > 0 else "disabled"
+            )
 
-    def load_player_screenshot_browser(self, player_name: str) -> None:
+    def load_player_screenshot_browser(self, player_name: str, *, focus_match_id: int | None = None) -> None:
         captured_since = self.total_scope_start(self.total_scope) if self.view_mode == "history" else None
         rows = [
             row
@@ -1337,7 +1930,17 @@ class OWTrackerUI:
             self.open_preview_button.configure(state="disabled")
             self.update_player_screenshot_nav()
             return
-        self.show_player_screenshot_at(0)
+        target_index = 0
+        if focus_match_id is not None:
+            for index, row in enumerate(rows):
+                try:
+                    row_match_id = int(row.get("match_id") or 0)
+                except (TypeError, ValueError):
+                    row_match_id = 0
+                if row_match_id == focus_match_id:
+                    target_index = index
+                    break
+        self.show_player_screenshot_at(target_index)
 
     def show_player_screenshot_at(self, index: int) -> None:
         if not self.player_screenshot_matches:
@@ -1368,10 +1971,10 @@ class OWTrackerUI:
         self.update_player_screenshot_nav()
 
     def show_previous_player_screenshot(self) -> None:
-        self.show_player_screenshot_at(self.player_screenshot_index - 1)
+        self.show_player_screenshot_at(self.player_screenshot_index + 1)
 
     def show_next_player_screenshot(self) -> None:
-        self.show_player_screenshot_at(self.player_screenshot_index + 1)
+        self.show_player_screenshot_at(self.player_screenshot_index - 1)
 
     def set_current_screenshot(
         self,
@@ -1488,11 +2091,30 @@ class OWTrackerUI:
         if not self.current_screenshot_path:
             return
 
+        note = "Marked from UI: needs OCR/hero/result review."
+        selected_context = self.selected_player_context or {}
+        selected_team = str(selected_context.get("team") or "").strip().lower()
+        try:
+            selected_slot = int(selected_context.get("slot_index") or 0)
+        except (TypeError, ValueError):
+            selected_slot = 0
+        selected_name = str(selected_context.get("player_name") or self.selected_player_name or "").strip()
+        if (
+            self.current_debug_context_type in ("match", "scan")
+            and selected_team in ("blue", "red")
+            and selected_slot > 0
+            and selected_name
+        ):
+            note = (
+                "Marked name OCR from UI: "
+                f"name_slot={selected_team}{selected_slot} player={selected_name}"
+            )
+
         mark_id = add_debug_mark(
             context_type=self.current_debug_context_type,
             context_id=self.current_debug_context_id,
             screenshot_path=self.current_screenshot_path,
-            note="Marked from UI: needs OCR/hero/result review.",
+            note=note,
         )
         context = self.current_debug_context_type
         if self.current_debug_context_id is not None:
@@ -1500,6 +2122,58 @@ class OWTrackerUI:
         self.status_var.set(f"Debug mark #{mark_id} saved for {context}.")
         self.log(f"Debug mark #{mark_id}: {context} | {self.current_screenshot_path}")
         self.refresh_mark_status()
+
+    def run_marked_name_repair(self) -> None:
+        if debug_mark_count() <= 0:
+            self.status_var.set("No debug marks to OCR-repair.")
+            self.log("Auto OCR skipped: no marked screenshots.")
+            return
+        if hasattr(self, "auto_ocr_marks_button"):
+            self.auto_ocr_marks_button.configure(state="disabled", text="Auto OCR running...")
+        self.status_var.set("Running slow OCR repair for marked names...")
+        self.log("Auto OCR marked names started. This is intentionally slow; run it out of game.")
+        thread = threading.Thread(target=self.marked_name_repair_worker, daemon=True)
+        thread.start()
+
+    def marked_name_repair_worker(self) -> None:
+        try:
+            report = repair_all_debug_marks()
+            self.events.put(("marked_ocr_done", report))
+        except Exception as exc:
+            self.events.put(("error", f"Auto OCR marked names failed: {exc}"))
+
+    def handle_marked_ocr_done(self, report: object) -> None:
+        if hasattr(self, "auto_ocr_marks_button"):
+            self.auto_ocr_marks_button.configure(state="normal", text="Auto OCR selected names")
+        checked = int(getattr(report, "checked_marks", 0) or 0)
+        updated = int(getattr(report, "updated_names", 0) or 0)
+        cleared = int(getattr(report, "cleared_marks", 0) or 0)
+        unresolved = list(getattr(report, "unresolved", []) or [])
+        self.status_var.set(
+            f"Auto OCR done: {updated} name fix(es), {cleared} mark(s) cleared, {len(unresolved)} unresolved."
+        )
+        self.log(
+            f"Auto OCR done: checked {checked}, fixed {updated} name(s), cleared {cleared} mark(s), "
+            f"unresolved {len(unresolved)}."
+        )
+        updates = list(getattr(report, "updates", []) or [])
+        for update in updates[:8]:
+            self.log(
+                "Auto OCR fixed "
+                f"{getattr(update, 'context_type', '?')} #{getattr(update, 'context_id', '?')} "
+                f"{getattr(update, 'team', '?')}{getattr(update, 'slot_index', '?')}: "
+                f"{getattr(update, 'old_name', '')} -> {getattr(update, 'new_name', '')}"
+            )
+        for message in unresolved[:6]:
+            self.log(f"Auto OCR unresolved: {message}")
+        if unresolved and not updated:
+            self.status_var.set(
+                "Auto OCR could not safely fix these marks. Click a player row, Mark wrong, then retry."
+            )
+        self.refresh_mark_status()
+        self.refresh_data()
+        if self.current_match_id is not None:
+            self.show_match_by_id(int(self.current_match_id))
 
     def clear_debug_marks_from_ui(self) -> None:
         count = clear_debug_marks()
@@ -1510,6 +2184,16 @@ class OWTrackerUI:
     def refresh_mark_status(self) -> None:
         count = debug_mark_count()
         self.mark_status_var.set(f"Debug marks: {count}")
+        self.mark_badge_var.set(str(count))
+        if hasattr(self, "mark_debug_button"):
+            self.mark_debug_button.configure(text=f"Mark wrong ({count})")
+        if hasattr(self, "mark_badge_label"):
+            self.mark_badge_label.configure(
+                bg=COLORS["red"] if count else COLORS["panel_4"],
+                fg="#ffffff" if count else COLORS["muted_2"],
+            )
+        if hasattr(self, "auto_ocr_marks_button"):
+            self.auto_ocr_marks_button.configure(state="normal" if count else "disabled")
         self.clear_marks_button.configure(state="normal" if count else "disabled")
 
     def clear_player_tree(self) -> None:
@@ -1755,6 +2439,8 @@ class OWTrackerUI:
             )
         if self.view_mode == "match":
             hero = self.player_value(player, "match_hero_name") or ""
+            if not hero:
+                hero = "DROP HERO"
         elif self.view_mode == "history":
             hero = self.player_value(player, "hero_summary") or ""
         else:
@@ -1794,6 +2480,7 @@ class OWTrackerUI:
 
     def show_player_detail(self, player_name: str, current_player: dict[str, object]) -> None:
         self.selected_player_name = player_name
+        self.selected_player_context = dict(current_player)
         history = player_history(player_name)
         recent = player_recent_matches(player_name, limit=6)
         matches = int(history.get("matches", 0) or 0)
@@ -1859,8 +2546,14 @@ class OWTrackerUI:
         self.player_detail_text.insert("end", "\n".join(lines))
         self.player_detail_text.configure(state="disabled")
 
-        if self.view_mode == "history":
-            self.load_player_screenshot_browser(player_name)
+        focus_match_id = None
+        if self.view_mode == "match":
+            try:
+                focus_match_id = int(current_player.get("match_id") or self.current_match_id or 0) or None
+            except (TypeError, ValueError):
+                focus_match_id = self.current_match_id
+        if self.view_mode in ("match", "history"):
+            self.load_player_screenshot_browser(player_name, focus_match_id=focus_match_id)
 
     def update_player_note_controls(self, selected_note: str | None) -> None:
         has_selection = bool(self.selected_player_name)
