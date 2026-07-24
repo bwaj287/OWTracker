@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from ctypes import wintypes
 
 from PIL import Image, ImageDraw, ImageOps, ImageTk
@@ -18,21 +18,27 @@ from database import (
     add_debug_mark,
     all_tracked_player_histories,
     clear_debug_marks,
+    delete_debug_mark,
+    delete_match,
     debug_mark_count,
     latest_matches,
     latest_opening_scans,
+    merge_player_names,
     match_players,
     opening_scan_players,
     player_history,
+    player_name_merge_plan,
     player_recent_matches,
     set_player_note,
+    update_match_player_name,
     update_match_player_hero,
     update_match_result,
+    update_opening_scan_player_name,
 )
 from hero_recognition import load_hero_manifest
 from marked_ocr_repair import repair_all_debug_marks
 from opening_scan import process_opening_scan
-from scoreboard_ocr import ocr_engine
+from scoreboard_ocr import ocr_engine, ocr_runtime_info
 from owtracker_hotkey import (
     USER32,
     ForegroundWindow,
@@ -66,6 +72,7 @@ EQUALS_RESULT_KEYS = {
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 BALL_ICON_PATH = BASE_DIR / "data" / "official_heroes" / "portraits" / "wrecking-ball.png"
+UI_ASSET_DIR = BASE_DIR / "assets" / "ui"
 PERFORMANCE_LOG_PATH = BASE_DIR / "data" / "performance_log.jsonl"
 HERO_STICKER_SLUGS = ("wrecking-ball", "tracer", "reinhardt", "juno", "kiriko")
 
@@ -233,6 +240,9 @@ class OWTrackerUI:
         self.root = root
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.hotkey_events: queue.Queue[object] = queue.Queue()
+        self.capture_jobs: queue.Queue[dict[str, object]] = queue.Queue()
+        self.capture_processor_lock = threading.Lock()
+        self.capture_processor_running = False
         self.keyboard_hook = None
         self.keyboard_proc = None
         self.last_hotkey_at: dict[int, float] = {}
@@ -281,7 +291,10 @@ class OWTrackerUI:
         self.root.configure(bg=COLORS["bg"])
         self.app_icon_photo = self.load_ball_photo((48, 48))
         self.header_icon_photo = self.load_ball_photo((62, 62))
-        self.header_strip_photo = None
+        self.header_banner_photo = self.load_ui_asset_photo("ow_header_banner.png")
+        self.header_strip_photo = self.load_ui_asset_photo("ow_hero_sticker_strip.png")
+        self.empty_preview_photo = self.load_ui_asset_photo("ow_empty_preview.png", (520, 330))
+        self.review_backplate_photo = self.load_ui_asset_photo("ow_review_backplate.png", (470, 80))
         self.hero_strip_photo = self.load_hero_strip_photo((440, 52))
         self.load_hero_options()
         if self.app_icon_photo is not None:
@@ -293,6 +306,7 @@ class OWTrackerUI:
         self.foreground_var = tk.StringVar(value="Foreground: unknown")
         self.last_action_var = tk.StringVar(value="Last action: none")
         self.performance_var = tk.StringVar(value="Last - perf: waiting for scan")
+        self.ocr_queue_var = tk.StringVar(value="OCR queue: idle")
         self.mark_status_var = tk.StringVar(value="Debug marks: 0")
         self.mark_badge_var = tk.StringVar(value="0")
         self.match_title_var = tk.StringVar(value="Loading latest match...")
@@ -316,9 +330,31 @@ class OWTrackerUI:
         self.show_latest_match()
         self.poll_hotkeys()
         self.poll_worker_events()
+        self.poll_mark_status()
         self.update_foreground_label()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def load_ui_asset_photo(
+        self,
+        filename: str,
+        size: tuple[int, int] | None = None,
+        *,
+        fit: bool = False,
+    ) -> ImageTk.PhotoImage | None:
+        path = UI_ASSET_DIR / filename
+        if not path.exists():
+            return None
+        try:
+            image = Image.open(path).convert("RGBA")
+            if size is not None:
+                if fit:
+                    image = ImageOps.fit(image, size, Image.Resampling.LANCZOS)
+                else:
+                    image = ImageOps.contain(image, size, Image.Resampling.LANCZOS)
+            return ImageTk.PhotoImage(image)
+        except Exception:
+            return None
 
     def load_ball_photo(self, size: tuple[int, int]) -> ImageTk.PhotoImage | None:
         if not BALL_ICON_PATH.exists():
@@ -726,6 +762,8 @@ class OWTrackerUI:
             return "danger"
         if "mark wrong" in normalized:
             return "warning"
+        if "delete" in normalized:
+            return "danger"
         if "clear" in normalized:
             return "ghost"
         if "auto ocr" in normalized or normalized == "latest":
@@ -901,24 +939,32 @@ class OWTrackerUI:
                 arrowcolor=[("active", "#ffffff")],
             )
 
-        header = tk.Frame(self.root, bg=COLORS["panel"], height=96, highlightbackground=COLORS["orange"], highlightthickness=0)
+        header_bg = "#07111c"
+        header = tk.Frame(self.root, bg=header_bg, height=112, highlightbackground=COLORS["orange"], highlightthickness=0)
         header.pack(fill="x")
         header.pack_propagate(False)
+        if self.header_banner_photo is not None:
+            tk.Label(header, image=self.header_banner_photo, bg=header_bg, bd=0, anchor="nw").place(
+                x=0,
+                y=0,
+                relwidth=1,
+                relheight=1,
+            )
 
-        title_group = tk.Frame(header, bg=COLORS["panel"])
-        title_group.pack(side="left", padx=22, pady=10)
+        title_group = tk.Frame(header, bg=header_bg)
+        title_group.pack(side="left", padx=22, pady=14)
 
         if self.header_icon_photo is not None:
-            icon_label = tk.Label(title_group, image=self.header_icon_photo, bg=COLORS["panel"])
+            icon_label = tk.Label(title_group, image=self.header_icon_photo, bg=header_bg)
             icon_label.pack(side="left", padx=(0, 12))
 
-        title_text_group = tk.Frame(title_group, bg=COLORS["panel"])
+        title_text_group = tk.Frame(title_group, bg=header_bg)
         title_text_group.pack(side="left")
 
         title = tk.Label(
             title_text_group,
             text="OWTracker",
-            bg=COLORS["panel"],
+            bg=header_bg,
             fg=COLORS["text"],
             font=("Bahnschrift SemiBold", 24),
             anchor="w",
@@ -928,14 +974,14 @@ class OWTrackerUI:
         subtitle = tk.Label(
             title_text_group,
             text="Capture review station | blue teammates, red opponents",
-            bg=COLORS["panel"],
+            bg=header_bg,
             fg=COLORS["muted"],
             font=("Segoe UI", 10),
             anchor="w",
         )
         subtitle.pack(anchor="w", pady=(2, 0))
 
-        hotkey_group = tk.Frame(header, bg=COLORS["panel"])
+        hotkey_group = tk.Frame(header, bg=header_bg)
         hotkey_group.pack(side="right", padx=22)
         for label, text, color in [
             ("-", "SCAN LOBBY", COLORS["blue"]),
@@ -971,7 +1017,7 @@ class OWTrackerUI:
             action_badge.pack(side="left")
 
         if self.header_strip_photo is not None:
-            sticker_strip = tk.Label(header, image=self.header_strip_photo, bg=COLORS["panel"], bd=0)
+            sticker_strip = tk.Label(header, image=self.header_strip_photo, bg=header_bg, bd=0)
             sticker_strip.pack(side="right", padx=(0, 8), pady=18)
 
         body = tk.PanedWindow(
@@ -1065,6 +1111,20 @@ class OWTrackerUI:
         )
         self.next_button.pack(side="left", padx=2)
 
+        self.delete_match_button = tk.Button(
+            nav_row,
+            text="Delete",
+            command=self.delete_current_match,
+            bg=COLORS["red"],
+            fg=COLORS["text"],
+            activebackground="#ff725f",
+            activeforeground="#ffffff",
+            relief="flat",
+            state="disabled",
+            width=8,
+        )
+        self.delete_match_button.pack(side="left", padx=(8, 2))
+
         tk.Label(
             nav_row,
             textvariable=self.match_meta_var,
@@ -1115,6 +1175,7 @@ class OWTrackerUI:
             columns=tuple(column for column, *_ in PLAYER_COLUMNS),
             show="headings",
             height=12,
+            selectmode="extended",
         )
         for column, title_text, _weight, min_width in PLAYER_COLUMNS:
             self.player_tree.heading(
@@ -1138,6 +1199,7 @@ class OWTrackerUI:
         self.player_tree.tag_configure("watch_signal", background="#221b0d")
         self.player_tree.bind("<Configure>", self.resize_player_columns)
         self.player_tree.bind("<ButtonRelease-1>", self.handle_player_row_click)
+        self.player_tree.bind("<<TreeviewSelect>>", self.handle_player_selection_change)
 
         scrollbar_y = ttk.Scrollbar(
             tree_frame,
@@ -1208,6 +1270,20 @@ class OWTrackerUI:
         )
         clear_note_button.pack(side="left", padx=(6, 0))
         self.player_note_buttons[None] = clear_note_button
+        self.merge_player_button = tk.Button(
+            note_controls,
+            text="Merge",
+            command=self.prompt_merge_selected_player,
+            bg=COLORS["blue_dark"],
+            fg=COLORS["text"],
+            activebackground=COLORS["blue"],
+            activeforeground="#ffffff",
+            relief="flat",
+            font=("Bahnschrift SemiBold", 9),
+            width=7,
+            state="disabled",
+        )
+        self.merge_player_button.pack(side="left", padx=(8, 0))
         tk.Label(
             self.player_detail_frame,
             textvariable=self.player_note_var,
@@ -1267,6 +1343,13 @@ class OWTrackerUI:
         review_card = tk.Frame(right, bg=COLORS["panel"], highlightbackground=COLORS["orange"], highlightthickness=2)
         review_card.pack(fill="both", expand=True, pady=(0, 12))
         tk.Frame(review_card, bg=COLORS["orange"], height=4).pack(fill="x")
+
+        if self.review_backplate_photo is not None:
+            tk.Label(review_card, image=self.review_backplate_photo, bg=COLORS["panel"], bd=0).pack(
+                fill="x",
+                padx=12,
+                pady=(10, 6),
+            )
 
         preview_label = tk.Label(
             review_card,
@@ -1502,7 +1585,7 @@ class OWTrackerUI:
         self.recent_scan_list.pack(fill="x", pady=(4, 0))
         self.recent_scan_list.bind("<<ListboxSelect>>", self.handle_recent_scan_select)
 
-        footer = tk.Frame(self.root, bg=COLORS["panel"], height=90)
+        footer = tk.Frame(self.root, bg=COLORS["panel"], height=108)
         footer.pack(fill="x", side="bottom")
         footer.pack_propagate(False)
 
@@ -1516,6 +1599,9 @@ class OWTrackerUI:
             fill="x", padx=18
         )
         tk.Label(footer, textvariable=self.performance_var, bg=COLORS["panel"], fg=COLORS["muted"], anchor="w").pack(
+            fill="x", padx=18
+        )
+        tk.Label(footer, textvariable=self.ocr_queue_var, bg=COLORS["panel"], fg=COLORS["blue"], anchor="w").pack(
             fill="x", padx=18
         )
         tk.Label(footer, textvariable=self.mark_status_var, bg=COLORS["panel"], fg=COLORS["muted"], anchor="w").pack(
@@ -1596,7 +1682,7 @@ class OWTrackerUI:
         try:
             ocr_engine()
             elapsed = time.monotonic() - started_at
-            self.events.put(("ocr_warmed", elapsed))
+            self.events.put(("ocr_warmed", (elapsed, ocr_runtime_info())))
         except Exception as exc:
             self.events.put(("ocr_warm_error", str(exc)))
 
@@ -1666,51 +1752,114 @@ class OWTrackerUI:
             screenshot_path = save_monitor_capture(window.hwnd)
             capture_finished_at = time.monotonic()
             capture_finished_cpu = time.process_time()
-            if key_name.startswith("="):
-                result = process_and_store_screenshot(screenshot_path)
-                if preset_result and result.match_id is not None:
-                    update_match_result(result.match_id, preset_result)
-                self.events.put(("f10_done", (result, preset_result)))
-            else:
-                scan_started_at = time.monotonic()
-                scan_started_cpu = time.process_time()
-                result = process_opening_scan(screenshot_path)
-                scan_finished_at = time.monotonic()
-                scan_finished_cpu = time.process_time()
-                perf = {
-                    "event": "scan_hotkey",
-                    "key": key_name,
-                    "scan_id": result.scan_id,
-                    "scan_status": result.scan_status,
-                    "game_mode": result.game_mode,
-                    "players": len(result.players),
-                    "screenshot_path": str(screenshot_path),
-                    "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                    "hotkey_to_worker_ms": self.round_ms(worker_started_at - triggered_at),
-                    "hotkey_to_screenshot_ms": self.round_ms(capture_finished_at - triggered_at),
-                    "screenshot": self.perf_step(
-                        capture_started_at,
-                        capture_finished_at,
-                        capture_started_cpu,
-                        capture_finished_cpu,
-                    ),
-                    "scan": self.perf_step(
-                        scan_started_at,
-                        scan_finished_at,
-                        scan_started_cpu,
-                        scan_finished_cpu,
-                    ),
-                    "total_worker": self.perf_step(
-                        worker_started_at,
-                        scan_finished_at,
-                        worker_started_cpu,
-                        scan_finished_cpu,
-                    ),
-                }
-                self.write_performance_log(perf)
-                self.events.put(("f9_done", (result, perf)))
+            job = {
+                "key_name": key_name,
+                "preset_result": preset_result,
+                "triggered_at": triggered_at,
+                "worker_started_at": worker_started_at,
+                "worker_started_cpu": worker_started_cpu,
+                "capture_started_at": capture_started_at,
+                "capture_started_cpu": capture_started_cpu,
+                "capture_finished_at": capture_finished_at,
+                "capture_finished_cpu": capture_finished_cpu,
+                "screenshot_path": screenshot_path,
+            }
+            self.capture_jobs.put(job)
+            queue_depth = self.capture_jobs.qsize()
+            self.events.put(("capture_queued", (key_name, screenshot_path, queue_depth)))
+            self.ensure_capture_processor()
         except Exception as exc:
             self.events.put(("error", f"{key_name} failed: {exc}"))
+
+    def ensure_capture_processor(self) -> None:
+        with self.capture_processor_lock:
+            if self.capture_processor_running:
+                return
+            self.capture_processor_running = True
+        thread = threading.Thread(target=self.capture_processor_worker, daemon=True)
+        thread.start()
+
+    def capture_processor_worker(self) -> None:
+        while True:
+            try:
+                job = self.capture_jobs.get(timeout=0.10)
+            except queue.Empty:
+                with self.capture_processor_lock:
+                    if self.capture_jobs.empty():
+                        self.capture_processor_running = False
+                        self.events.put(("capture_queue_idle", None))
+                        return
+                continue
+
+            try:
+                self.process_capture_job(job)
+            finally:
+                self.capture_jobs.task_done()
+                remaining = self.capture_jobs.qsize()
+                self.events.put(("capture_queue_progress", remaining))
+
+    def process_capture_job(self, job: dict[str, object]) -> None:
+        key_name = str(job["key_name"])
+        preset_result = job.get("preset_result")
+        preset_result_text = str(preset_result) if preset_result else None
+        screenshot_path = Path(job["screenshot_path"])
+        triggered_at = float(job["triggered_at"])
+        worker_started_at = float(job["worker_started_at"])
+        worker_started_cpu = float(job["worker_started_cpu"])
+        capture_started_at = float(job["capture_started_at"])
+        capture_started_cpu = float(job["capture_started_cpu"])
+        capture_finished_at = float(job["capture_finished_at"])
+        capture_finished_cpu = float(job["capture_finished_cpu"])
+
+        try:
+            self.events.put(("capture_processing", (key_name, screenshot_path, self.capture_jobs.qsize())))
+            if key_name.startswith("="):
+                result = process_and_store_screenshot(screenshot_path)
+                if preset_result_text and result.match_id is not None:
+                    update_match_result(result.match_id, preset_result_text)
+                self.events.put(("f10_done", (result, preset_result_text)))
+                return
+
+            scan_started_at = time.monotonic()
+            scan_started_cpu = time.process_time()
+            result = process_opening_scan(screenshot_path)
+            scan_finished_at = time.monotonic()
+            scan_finished_cpu = time.process_time()
+            perf = {
+                "event": "scan_hotkey",
+                "key": key_name,
+                "scan_id": result.scan_id,
+                "scan_status": result.scan_status,
+                "game_mode": result.game_mode,
+                "players": len(result.players),
+                "screenshot_path": str(screenshot_path),
+                "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "hotkey_to_worker_ms": self.round_ms(worker_started_at - triggered_at),
+                "hotkey_to_screenshot_ms": self.round_ms(capture_finished_at - triggered_at),
+                "queue_wait_ms": self.round_ms(scan_started_at - capture_finished_at),
+                "screenshot": self.perf_step(
+                    capture_started_at,
+                    capture_finished_at,
+                    capture_started_cpu,
+                    capture_finished_cpu,
+                ),
+                "scan": self.perf_step(
+                    scan_started_at,
+                    scan_finished_at,
+                    scan_started_cpu,
+                    scan_finished_cpu,
+                ),
+                "total_worker": self.perf_step(
+                    worker_started_at,
+                    scan_finished_at,
+                    worker_started_cpu,
+                    scan_finished_cpu,
+                ),
+            }
+            self.write_performance_log(perf)
+            self.events.put(("f9_done", (result, perf)))
+        except Exception as exc:
+            self.events.put(("error", f"{key_name} OCR failed for {screenshot_path.name}: {exc}"))
 
     @staticmethod
     def round_ms(seconds: float) -> int:
@@ -1739,12 +1888,14 @@ class OWTrackerUI:
         total = perf.get("total_worker", {})
         if not isinstance(screenshot, dict) or not isinstance(scan, dict) or not isinstance(total, dict):
             return "Last - perf: unavailable"
+        queue_wait_ms = int(perf.get("queue_wait_ms", 0) or 0)
+        queue_note = f", queue {queue_wait_ms}ms" if queue_wait_ms > 50 else ""
         return (
             f"Last - perf scan #{perf.get('scan_id')}: "
             f"press->shot {perf.get('hotkey_to_screenshot_ms')}ms "
             f"(shot {screenshot.get('wall_ms')}ms, CPU {screenshot.get('cpu_ms')}ms/"
             f"{screenshot.get('avg_cpu_total_percent')}%); "
-            f"scan {scan.get('wall_ms')}ms, CPU {scan.get('cpu_ms')}ms/"
+            f"scan {scan.get('wall_ms')}ms{queue_note}, CPU {scan.get('cpu_ms')}ms/"
             f"{scan.get('avg_cpu_total_percent')}%; "
             f"total {total.get('wall_ms')}ms, CPU {total.get('cpu_ms')}ms/"
             f"{total.get('avg_cpu_total_percent')}%"
@@ -1765,7 +1916,27 @@ class OWTrackerUI:
             except queue.Empty:
                 break
 
-            if event_name == "f10_done":
+            if event_name == "capture_queued":
+                key_name, screenshot_path, queue_depth = payload if isinstance(payload, tuple) else ("?", "", 0)
+                queue_text = "processing now" if int(queue_depth or 0) <= 1 else f"queue {queue_depth}"
+                self.log(f"{key_name} screenshot saved: {Path(str(screenshot_path)).name} | OCR {queue_text}")
+                self.last_action_var.set(f"Last action: {key_name} screenshot queued for OCR")
+                waiting = max(0, int(queue_depth or 0))
+                self.ocr_queue_var.set(f"OCR queue: waiting {waiting} screenshot(s)")
+            elif event_name == "capture_processing":
+                key_name, screenshot_path, remaining = payload if isinstance(payload, tuple) else ("?", "", 0)
+                self.ocr_queue_var.set(
+                    f"OCR queue: processing {key_name} {Path(str(screenshot_path)).name} | waiting {int(remaining or 0)}"
+                )
+            elif event_name == "capture_queue_progress":
+                remaining = int(payload or 0)
+                if remaining:
+                    self.ocr_queue_var.set(f"OCR queue: processing next | waiting {remaining}")
+                else:
+                    self.ocr_queue_var.set("OCR queue: finishing current screenshot")
+            elif event_name == "capture_queue_idle":
+                self.ocr_queue_var.set("OCR queue: idle")
+            elif event_name == "f10_done":
                 result, preset_result = payload if isinstance(payload, tuple) else (payload, None)
                 preset_note = f" result {preset_result}" if preset_result else ""
                 self.last_action_var.set(f"Last action: ={preset_note} saved {Path(result.screenshot_path).name}")
@@ -1810,7 +1981,12 @@ class OWTrackerUI:
                 self.status_var.set(str(payload))
                 self.log(str(payload))
             elif event_name == "ocr_warmed":
-                self.log(f"OCR warmup ready in {float(payload):.1f}s. First - scan should be faster now.")
+                if isinstance(payload, tuple):
+                    elapsed, runtime_info = payload
+                else:
+                    elapsed, runtime_info = payload, ""
+                suffix = f" | {runtime_info}" if runtime_info else ""
+                self.log(f"OCR warmup ready in {float(elapsed):.1f}s. First - scan should be faster now.{suffix}")
             elif event_name == "ocr_warm_error":
                 self.log(f"OCR warmup skipped: {payload}")
             elif event_name == "marked_ocr_done":
@@ -1940,7 +2116,10 @@ class OWTrackerUI:
             self.current_debug_context_id = None
             self.preview_photo = None
             self.preview_path_var.set("No screenshot selected.")
-            self.preview_image_label.configure(image="", text="No screenshot selected for this player")
+            if self.empty_preview_photo is not None:
+                self.preview_image_label.configure(image=self.empty_preview_photo, text="")
+            else:
+                self.preview_image_label.configure(image="", text="No screenshot selected for this player")
             self.mark_debug_button.configure(state="disabled")
             self.open_preview_button.configure(state="disabled")
             self.update_player_screenshot_nav()
@@ -2019,7 +2198,10 @@ class OWTrackerUI:
         self.preview_title_var.set(label)
         self.review_summary_var.set("Select a match or capture to review.")
         self.preview_path_var.set("No screenshot selected.")
-        self.preview_image_label.configure(image="", text="No screenshot selected")
+        if self.empty_preview_photo is not None:
+            self.preview_image_label.configure(image=self.empty_preview_photo, text="")
+        else:
+            self.preview_image_label.configure(image="", text="No screenshot selected")
         self.mark_debug_button.configure(state="disabled")
         self.open_preview_button.configure(state="disabled")
 
@@ -2164,12 +2346,14 @@ class OWTrackerUI:
         updated = int(getattr(report, "updated_names", 0) or 0)
         cleared = int(getattr(report, "cleared_marks", 0) or 0)
         unresolved = list(getattr(report, "unresolved", []) or [])
+        suggestions = list(getattr(report, "suggestions", []) or [])
         self.status_var.set(
-            f"Auto OCR done: {updated} name fix(es), {cleared} mark(s) cleared, {len(unresolved)} unresolved."
+            f"Auto OCR done: {updated} name fix(es), {cleared} mark(s) cleared, "
+            f"{len(suggestions)} choice(s), {len(unresolved)} unresolved."
         )
         self.log(
             f"Auto OCR done: checked {checked}, fixed {updated} name(s), cleared {cleared} mark(s), "
-            f"unresolved {len(unresolved)}."
+            f"choices {len(suggestions)}, unresolved {len(unresolved)}."
         )
         updates = list(getattr(report, "updates", []) or [])
         for update in updates[:8]:
@@ -2181,7 +2365,17 @@ class OWTrackerUI:
             )
         for message in unresolved[:6]:
             self.log(f"Auto OCR unresolved: {message}")
-        if unresolved and not updated:
+        for suggestion in suggestions[:6]:
+            self.log(
+                "Auto OCR choice "
+                f"{getattr(suggestion, 'context_type', '?')} #{getattr(suggestion, 'context_id', '?')} "
+                f"{getattr(suggestion, 'team', '?')}{getattr(suggestion, 'slot_index', '?')}: "
+                f"{getattr(suggestion, 'stored_name', '')}"
+            )
+        if suggestions:
+            self.status_var.set(f"Auto OCR found {len(suggestions)} high-confidence choice(s). Pick one to apply.")
+            self.show_ocr_suggestion_dialog(suggestions)
+        elif unresolved and not updated:
             self.status_var.set(
                 "Auto OCR could not safely fix these marks. Click a player row, Mark wrong, then retry."
             )
@@ -2189,6 +2383,210 @@ class OWTrackerUI:
         self.refresh_data()
         if self.current_match_id is not None:
             self.show_match_by_id(int(self.current_match_id))
+
+    def show_ocr_suggestion_dialog(self, suggestions: list[object]) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Auto OCR choices")
+        dialog.configure(bg=COLORS["panel"])
+        dialog.geometry("720x520")
+        dialog.minsize(560, 360)
+        dialog.transient(self.root)
+
+        header = tk.Frame(dialog, bg=COLORS["panel"])
+        header.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(
+            header,
+            text="Auto OCR found high-confidence choices",
+            bg=COLORS["panel"],
+            fg=COLORS["orange"],
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            header,
+            text="Pick the correct player name. Applying a choice updates the slot and clears that mark.",
+            bg=COLORS["panel"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill="x", pady=(4, 0))
+
+        body_shell = tk.Frame(dialog, bg=COLORS["line"])
+        body_shell.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        canvas = tk.Canvas(body_shell, bg=COLORS["panel_2"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body_shell, orient="vertical", command=canvas.yview, style="OW.Vertical.TScrollbar")
+        content = tk.Frame(canvas, bg=COLORS["panel_2"])
+        content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=content, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+        scrollbar.pack(side="right", fill="y")
+
+        for index, suggestion in enumerate(suggestions, start=1):
+            card = tk.Frame(content, bg=COLORS["panel_3"], padx=12, pady=10)
+            card.pack(fill="x", padx=10, pady=(10, 0))
+            context_type = getattr(suggestion, "context_type", "?")
+            context_id = getattr(suggestion, "context_id", "?")
+            team = getattr(suggestion, "team", "?")
+            slot_index = getattr(suggestion, "slot_index", "?")
+            stored_name = getattr(suggestion, "stored_name", "")
+            reason = getattr(suggestion, "reason", "")
+            tk.Label(
+                card,
+                text=f"{index}. {context_type} #{context_id} {team}{slot_index}: current '{stored_name}'",
+                bg=COLORS["panel_3"],
+                fg=COLORS["text"],
+                font=("Segoe UI", 10, "bold"),
+                anchor="w",
+            ).pack(fill="x")
+            tk.Label(
+                card,
+                text=str(reason),
+                bg=COLORS["panel_3"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8),
+                anchor="w",
+                wraplength=640,
+            ).pack(fill="x", pady=(2, 6))
+            buttons = tk.Frame(card, bg=COLORS["panel_3"])
+            buttons.pack(fill="x")
+            for candidate in list(getattr(suggestion, "candidates", []) or [])[:4]:
+                name = str(getattr(candidate, "name", "") or "").strip()
+                if not name:
+                    continue
+                confidence = float(getattr(candidate, "confidence", 0.0) or 0.0)
+                score = float(getattr(candidate, "score", 0.0) or 0.0)
+                votes = int(getattr(candidate, "votes", 0) or 0)
+                known_matches = int(getattr(candidate, "known_matches", 0) or 0)
+                label = f"{name}  conf {confidence:.2f}  votes {votes}"
+                if known_matches:
+                    label += f"  seen {known_matches}"
+                label += f"  score {score:.2f}"
+                tk.Button(
+                    buttons,
+                    text=label,
+                    command=lambda s=suggestion, n=name, d=dialog: self.apply_ocr_suggestion(s, n, d),
+                    bg=COLORS["blue"],
+                    fg="#06111c",
+                    activebackground=COLORS["orange"],
+                    activeforeground="#06111c",
+                    relief="flat",
+                    padx=10,
+                    pady=6,
+                    font=("Segoe UI", 9, "bold"),
+                ).pack(side="left", padx=(0, 8), pady=(0, 4))
+
+            manual = tk.Frame(card, bg=COLORS["panel_3"])
+            manual.pack(fill="x", pady=(6, 0))
+            tk.Label(
+                manual,
+                text="Manual fix",
+                bg=COLORS["panel_3"],
+                fg=COLORS["muted"],
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=(0, 8))
+            manual_value = tk.StringVar(value=str(stored_name).strip())
+            entry = tk.Entry(
+                manual,
+                textvariable=manual_value,
+                bg=COLORS["panel"],
+                fg=COLORS["text"],
+                insertbackground=COLORS["orange"],
+                relief="flat",
+                width=22,
+                font=("Segoe UI", 9, "bold"),
+            )
+            entry.pack(side="left", padx=(0, 8), ipady=5)
+            tk.Button(
+                manual,
+                text="Apply manual",
+                command=lambda s=suggestion, v=manual_value, d=dialog: self.apply_ocr_suggestion(
+                    s,
+                    v.get(),
+                    d,
+                ),
+                bg=COLORS["orange"],
+                fg="#06111c",
+                activebackground=COLORS["blue"],
+                activeforeground="#06111c",
+                relief="flat",
+                padx=10,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left")
+            entry.bind(
+                "<Return>",
+                lambda _event, s=suggestion, v=manual_value, d=dialog: self.apply_ocr_suggestion(
+                    s,
+                    v.get(),
+                    d,
+                ),
+            )
+
+        footer = tk.Frame(dialog, bg=COLORS["panel"])
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        tk.Button(
+            footer,
+            text="Close",
+            command=dialog.destroy,
+            bg=COLORS["panel_4"],
+            fg=COLORS["text"],
+            relief="flat",
+            padx=18,
+            pady=7,
+        ).pack(side="right")
+
+    def apply_ocr_suggestion(self, suggestion: object, player_name: str, dialog: tk.Toplevel | None = None) -> None:
+        player_name = player_name.strip()
+        if not player_name:
+            self.status_var.set("Manual OCR fix needs a player name.")
+            self.log("Auto OCR choice skipped: empty player name.")
+            return
+        context_type = str(getattr(suggestion, "context_type", ""))
+        context_id = int(getattr(suggestion, "context_id", 0) or 0)
+        team = str(getattr(suggestion, "team", ""))
+        slot_index = int(getattr(suggestion, "slot_index", 0) or 0)
+        mark_id = int(getattr(suggestion, "mark_id", 0) or 0)
+        old_name = str(getattr(suggestion, "stored_name", "") or "")
+        try:
+            if context_type == "match":
+                update_match_player_name(
+                    match_id=context_id,
+                    team=team,
+                    slot_index=slot_index,
+                    player_name=player_name,
+                )
+            elif context_type == "scan":
+                update_opening_scan_player_name(
+                    scan_id=context_id,
+                    team=team,
+                    slot_index=slot_index,
+                    player_name=player_name,
+                )
+            else:
+                raise ValueError(f"Unsupported OCR suggestion context: {context_type}")
+            if mark_id:
+                delete_debug_mark(mark_id)
+        except Exception as exc:
+            self.status_var.set(f"Could not apply OCR choice: {exc}")
+            self.log(f"Auto OCR choice failed: {exc}")
+            return
+
+        self.log(
+            f"Auto OCR choice applied: {context_type} #{context_id} {team}{slot_index} "
+            f"{old_name} -> {player_name}"
+        )
+        self.status_var.set(f"Applied OCR choice: {old_name} -> {player_name}")
+        if dialog is not None:
+            dialog.destroy()
+        self.refresh_mark_status()
+        self.refresh_data()
+        if context_type == "match":
+            self.show_match_by_id(context_id)
+        elif context_type == "scan":
+            scans = [dict(row) for row in latest_opening_scans(1000) if int(row["id"]) == context_id]
+            if scans:
+                self.show_scan_row(scans[0])
 
     def clear_debug_marks_from_ui(self) -> None:
         count = clear_debug_marks()
@@ -2210,6 +2608,10 @@ class OWTrackerUI:
         if hasattr(self, "auto_ocr_marks_button"):
             self.auto_ocr_marks_button.configure(state="normal" if count else "disabled")
         self.clear_marks_button.configure(state="normal" if count else "disabled")
+
+    def poll_mark_status(self) -> None:
+        self.refresh_mark_status()
+        self.root.after(3000, self.poll_mark_status)
 
     def clear_player_tree(self) -> None:
         for item in self.player_tree.get_children():
@@ -2326,6 +2728,47 @@ class OWTrackerUI:
                 self.show_match_at_index(index)
                 break
 
+    def delete_current_match(self) -> None:
+        if self.current_match_id is None:
+            return
+
+        match_id = int(self.current_match_id)
+        match_index = self.match_index
+        match = self.match_rows[match_index] if 0 <= match_index < len(self.match_rows) else {}
+        result = str(match.get("match_result") or "Not set")
+        captured_at = self.format_timestamp_minute(match.get("captured_at"))
+        screenshot_path = str(match.get("screenshot_path") or "")
+        confirmed = messagebox.askyesno(
+            "Delete match",
+            (
+                f"Delete match #{match_id} from OWTracker stats?\n\n"
+                f"Result: {result}\n"
+                f"Captured: {captured_at}\n\n"
+                "This removes the match and its player rows from the database. "
+                "The screenshot file will stay on disk."
+            ),
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        deleted = delete_match(match_id)
+        if not deleted.get("matches"):
+            self.status_var.set(f"Match #{match_id} was already deleted.")
+            self.log(f"Delete match skipped: match #{match_id} no longer exists.")
+        else:
+            self.status_var.set(f"Deleted match #{match_id}; screenshot kept.")
+            self.log(
+                f"Deleted match #{match_id}: removed {deleted.get('players', 0)} player rows; "
+                f"screenshot kept at {screenshot_path or 'unknown'}."
+            )
+
+        self.refresh_data()
+        if self.match_rows:
+            self.show_match_at_index(min(match_index, len(self.match_rows) - 1))
+        else:
+            self.show_total_view()
+
     def update_match_controls(self) -> None:
         showing_match = self.current_match_id is not None and bool(self.match_rows)
         self.previous_button.configure(
@@ -2336,6 +2779,7 @@ class OWTrackerUI:
         )
         self.next_button.configure(state="normal" if showing_match and self.match_index > 0 else "disabled")
         self.latest_button.configure(state="normal" if self.match_rows else "disabled")
+        self.delete_match_button.configure(state="normal" if showing_match else "disabled")
         for scope, button in self.total_scope_buttons.items():
             selected = self.view_mode == "history" and scope == self.total_scope
             button.configure(
@@ -2585,6 +3029,38 @@ class OWTrackerUI:
                 fg="#08111c" if is_selected else COLORS["text"],
                 relief="sunken" if is_selected else "flat",
             )
+        if hasattr(self, "merge_player_button"):
+            self.update_merge_player_button_state()
+
+    def handle_player_selection_change(self, _event: tk.Event) -> None:
+        self.update_merge_player_button_state()
+
+    def selected_player_names_for_merge(self) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+        for item_id in self.player_tree.selection():
+            player = self.player_row_players.get(item_id)
+            if not player:
+                continue
+            name = str(player.get("player_name") or "").strip()
+            if not name:
+                continue
+            normalized = name.casefold()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            names.append(name)
+        return names
+
+    def update_merge_player_button_state(self) -> None:
+        if not hasattr(self, "merge_player_button"):
+            return
+        names = self.selected_player_names_for_merge()
+        enabled = len(names) == 2
+        self.merge_player_button.configure(
+            state="normal" if enabled else "disabled",
+            text=f"Merge {len(names)}/2" if names else "Merge",
+        )
 
     def save_selected_player_note(self, note_kind: str | None) -> None:
         if not self.selected_player_name:
@@ -2592,6 +3068,54 @@ class OWTrackerUI:
         set_player_note(self.selected_player_name, note_kind)
         label = PLAYER_NOTE_LABELS.get(note_kind, ("", "none"))[1] if note_kind else "none"
         self.log(f"Player mark saved: {self.selected_player_name} -> {label}")
+        self.refresh_current_view()
+
+    def prompt_merge_selected_player(self) -> None:
+        names = self.selected_player_names_for_merge()
+        if len(names) != 2:
+            messagebox.showinfo(
+                "Merge player names",
+                "Select exactly two different player rows, then press Merge.",
+                parent=self.root,
+            )
+            return
+
+        try:
+            plan = player_name_merge_plan(names[0], names[1])
+        except Exception as exc:
+            messagebox.showerror("Merge player names", str(exc), parent=self.root)
+            return
+
+        canonical = plan["canonical"]
+        merged = plan["merged"]
+        confirmed = messagebox.askyesno(
+            "Confirm manual merge",
+            (
+                "Merge the two selected entries now?\n\n"
+                f"Keep: {canonical['display_name']} "
+                f"({canonical['matches']} match(es), {canonical['scans']} scan(s))\n"
+                f"Merge into it: {merged['display_name']} "
+                f"({merged['matches']} match(es), {merged['scans']} scan(s))\n\n"
+                "This updates stored match rows, scan rows, and player marks. "
+                "It only happens because you manually selected these two rows."
+            ),
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        try:
+            report = merge_player_names(names[0], names[1])
+        except Exception as exc:
+            messagebox.showerror("Merge player names", str(exc), parent=self.root)
+            return
+
+        self.selected_player_name = str(report["canonical_name"])
+        self.log(
+            f"Merged player names: {report['merged_name']} -> {report['canonical_name']} "
+            f"({report['updated_match_rows']} match row(s), {report['updated_scan_rows']} scan row(s))."
+        )
+        self.status_var.set(f"Merged {report['merged_name']} into {report['canonical_name']}.")
         self.refresh_current_view()
 
     def refresh_current_view(self) -> None:

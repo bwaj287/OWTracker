@@ -45,12 +45,35 @@ class RepairUpdate:
     evidence: str
 
 
+@dataclass(frozen=True)
+class RepairCandidateOption:
+    name: str
+    confidence: float
+    score: float
+    votes: int
+    known_matches: int
+    sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RepairSuggestion:
+    mark_id: int
+    context_type: str
+    context_id: int
+    team: str
+    slot_index: int
+    stored_name: str
+    reason: str
+    candidates: list[RepairCandidateOption]
+
+
 @dataclass
 class RepairReport:
     checked_marks: int = 0
     cleared_marks: int = 0
     updated_names: int = 0
     updates: list[RepairUpdate] = field(default_factory=list)
+    suggestions: list[RepairSuggestion] = field(default_factory=list)
     unresolved: list[str] = field(default_factory=list)
 
 
@@ -227,7 +250,12 @@ def read_target_slot_name(
     hdr_image = normalize_hdr_for_ocr(image)
     crop_pairs = []
     for name_x1_ratio, name_x2_ratio in name_ranges_for_layout(layout_name):
-        vertical_ranges = [("main", name_bottom)]
+        vertical_ranges = []
+        if layout_name != "hero_detail_panel_scoreboard":
+            name_only_bottom = min(row_bottom - inset, round(row_top + row_height * 0.54))
+            if name_only_bottom > row_top + inset + 8:
+                vertical_ranges.append(("name_only", name_only_bottom))
+        vertical_ranges.append(("main", name_bottom))
         full_name_bottom = row_bottom - inset
         if full_name_bottom > name_bottom + 2:
             vertical_ranges.append(("full", full_name_bottom))
@@ -493,10 +521,18 @@ def choose_repair_candidate(
         elif stored_key.endswith(best_key):
             extra = stored_key[: -len(best_key)]
         numeric_tail_pollution = bool(extra) and extra.isdecimal()
+        current_ocr_sources = [source for source in best.sources if source.startswith("ocr")]
+        current_screenshot_override = (
+            len(current_ocr_sources) >= 3
+            and best.best_confidence >= 0.90
+            and best.average_confidence >= 0.84
+        )
         if not numeric_tail_pollution:
-            return None, (
-                f"best alternative '{best.name}' is a shorter substring of stored name '{stored_name}'"
-            )
+            if not current_screenshot_override:
+                return None, (
+                    f"best alternative '{best.name}' is a shorter substring of stored name '{stored_name}'"
+                )
+            stored_score = min(stored_score, best.score - 0.22)
 
     has_independent_evidence = best.votes >= 2 or best.known_matches > 0 or any(
         source.startswith("scan") for source in best.sources
@@ -517,11 +553,51 @@ def choose_repair_candidate(
     )
 
 
+def repair_suggestion_options(
+    candidates: list[AggregatedCandidate],
+    *,
+    limit: int = 4,
+    stored_name: str = "",
+) -> list[RepairCandidateOption]:
+    output: list[RepairCandidateOption] = []
+    stored_key = normalize_name_for_scan_match(stored_name)
+    for candidate in candidates:
+        candidate_key = normalize_name_for_scan_match(candidate.name)
+        likely_suffix_repair = (
+            bool(stored_key)
+            and candidate_key.startswith(stored_key)
+            and 1 <= len(candidate_key) - len(stored_key) <= 2
+            and candidate.best_confidence >= 0.78
+        )
+        if candidate.best_confidence < 0.70 and candidate.score < 0.82:
+            continue
+        if candidate.votes < 2 and candidate.known_matches <= 0 and not likely_suffix_repair:
+            continue
+        output.append(
+            RepairCandidateOption(
+                name=candidate.name,
+                confidence=round(candidate.best_confidence, 4),
+                score=round(candidate.score, 4),
+                votes=candidate.votes,
+                known_matches=candidate.known_matches,
+                sources=candidate.sources[:8],
+            )
+        )
+        if len(output) >= limit:
+            break
+    return output
+
+
 def target_slot_from_note(note: str) -> tuple[str, int] | None:
     match = re.search(r"name_slot=(blue|red)(\d+)", note, flags=re.IGNORECASE)
     if not match:
         return None
     return match.group(1).lower(), int(match.group(2))
+
+
+def is_resolved_non_name_mark(note: str) -> bool:
+    normalized = note.strip().lower()
+    return normalized.startswith("manual hero correction from hero deck:")
 
 
 def filter_target_slots(
@@ -568,6 +644,20 @@ def repair_match_mark(
         candidates = aggregate_candidates(candidates_by_slot.get(key, {}), known_names)
         chosen, reason = choose_repair_candidate(stored_name=stored_name, candidates=candidates)
         if chosen is None:
+            options = repair_suggestion_options(candidates, stored_name=stored_name)
+            if options:
+                report.suggestions.append(
+                    RepairSuggestion(
+                        mark_id=mark_id,
+                        context_type="match",
+                        context_id=match_id,
+                        team=key[0],
+                        slot_index=key[1],
+                        stored_name=stored_name,
+                        reason=reason,
+                        candidates=options,
+                    )
+                )
             if "agrees with stored" not in reason:
                 unresolved.append(f"{key[0]}{key[1]} {stored_name}: {reason}")
             continue
@@ -635,6 +725,20 @@ def repair_scan_mark(
         candidates = aggregate_candidates(candidates_by_slot.get(key, {}), known_names)
         chosen, reason = choose_repair_candidate(stored_name=stored_name, candidates=candidates)
         if chosen is None:
+            options = repair_suggestion_options(candidates, stored_name=stored_name)
+            if options:
+                report.suggestions.append(
+                    RepairSuggestion(
+                        mark_id=mark_id,
+                        context_type="scan",
+                        context_id=scan_id,
+                        team=key[0],
+                        slot_index=key[1],
+                        stored_name=stored_name,
+                        reason=reason,
+                        candidates=options,
+                    )
+                )
             if "agrees with stored" not in reason:
                 unresolved.append(f"{key[0]}{key[1]} {stored_name}: {reason}")
             continue
@@ -683,6 +787,7 @@ def write_repair_log(report: RepairReport) -> None:
         "cleared_marks": report.cleared_marks,
         "updated_names": report.updated_names,
         "updates": [asdict(update) for update in report.updates],
+        "suggestions": [asdict(suggestion) for suggestion in report.suggestions],
         "unresolved": report.unresolved,
     }
     with REPAIR_LOG_PATH.open("a", encoding="utf-8") as handle:
@@ -699,13 +804,18 @@ def repair_all_debug_marks() -> RepairReport:
         context_type = str(mark["context_type"])
         context_id = mark["context_id"]
         mark_id = int(mark["id"])
+        note = str(mark.get("note") or "")
+        if target_slot_from_note(note) is None and is_resolved_non_name_mark(note):
+            delete_debug_mark(mark_id)
+            report.cleared_marks += 1
+            continue
         if context_id is None:
             report.unresolved.append(f"mark #{mark_id}: screenshot mark has no match/scan id")
             continue
         if context_type == "match":
-            repair_match_mark(mark_id, int(context_id), report, known_names, note=str(mark.get("note") or ""))
+            repair_match_mark(mark_id, int(context_id), report, known_names, note=note)
         elif context_type == "scan":
-            repair_scan_mark(mark_id, int(context_id), report, known_names, note=str(mark.get("note") or ""))
+            repair_scan_mark(mark_id, int(context_id), report, known_names, note=note)
         else:
             report.unresolved.append(f"mark #{mark_id}: screenshot-only mark cannot be name-repaired")
 

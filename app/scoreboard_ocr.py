@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
+import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -91,13 +93,160 @@ def ocr_available() -> bool:
     return RapidOCR is not None
 
 
+def ocr_cuda_requested() -> bool:
+    value = os.getenv("OWTRACKER_OCR_CUDA", "").strip().lower()
+    provider = os.getenv("OWTRACKER_OCR_PROVIDER", "").strip().lower()
+    return value in {"1", "true", "yes", "on", "cuda", "gpu"} or provider in {"cuda", "gpu"}
+
+
+def ocr_directml_requested() -> bool:
+    provider = os.getenv("OWTRACKER_OCR_PROVIDER", "").strip().lower()
+    value = os.getenv("OWTRACKER_OCR_DIRECTML", "").strip().lower()
+    return provider in {"directml", "dml"} or value in {"1", "true", "yes", "on", "directml", "dml"}
+
+
+def ocr_provider_label() -> str:
+    if ocr_directml_requested():
+        return "DirectML requested"
+    if ocr_cuda_requested():
+        return "CUDA requested"
+    return "off"
+
+
+def rapidocr_init_kwargs() -> dict[str, Any]:
+    if not ocr_cuda_requested() or ocr_directml_requested():
+        return {}
+
+    # RapidOCR's UpdateParameters expects model_path to be present whenever a
+    # Det/Cls/Rec option is overridden. Empty paths tell it to keep defaults.
+    return {
+        "det_use_cuda": True,
+        "det_model_path": "",
+        "cls_use_cuda": True,
+        "cls_model_path": "",
+        "rec_use_cuda": True,
+        "rec_model_path": "",
+    }
+
+
+def install_directml_session_patch() -> None:
+    if not ocr_directml_requested():
+        return
+
+    try:
+        import rapidocr_onnxruntime.ch_ppocr_v2_cls.text_cls as cls_module
+        import rapidocr_onnxruntime.ch_ppocr_v3_det.text_detect as det_module
+        import rapidocr_onnxruntime.ch_ppocr_v3_rec.text_recognize as rec_module
+        import rapidocr_onnxruntime.utils as rapid_utils
+        from onnxruntime import GraphOptimizationLevel, InferenceSession, SessionOptions, get_available_providers
+    except Exception:
+        return
+
+    class DirectMLOrtInferSession:
+        def __init__(self, config: dict[str, Any]) -> None:
+            sess_opt = SessionOptions()
+            sess_opt.log_severity_level = 4
+            sess_opt.enable_cpu_mem_arena = False
+            sess_opt.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_ALL
+
+            cpu_ep = "CPUExecutionProvider"
+            cpu_provider_options = {"arena_extend_strategy": "kSameAsRequested"}
+            dml_ep = "DmlExecutionProvider"
+
+            providers: list[Any] = []
+            if dml_ep in get_available_providers():
+                providers.append((dml_ep, {"device_id": 0}))
+            providers.append((cpu_ep, cpu_provider_options))
+
+            self._verify_model(config["model_path"])
+            self.session = InferenceSession(
+                config["model_path"],
+                sess_options=sess_opt,
+                providers=providers,
+            )
+
+            if dml_ep not in self.session.get_providers():
+                warnings.warn(
+                    f"{dml_ep} is not available; OCR inference is falling back to {cpu_ep}.",
+                    RuntimeWarning,
+                )
+
+        def __call__(self, input_content: np.ndarray) -> np.ndarray:
+            input_dict = dict(zip(self.get_input_names(), [input_content]))
+            try:
+                return self.session.run(self.get_output_names(), input_dict)
+            except Exception as exc:
+                raise rapid_utils.ONNXRuntimeError("ONNXRuntime inference failed.") from exc
+
+        def get_input_names(self) -> list[str]:
+            return [item.name for item in self.session.get_inputs()]
+
+        def get_output_names(self) -> list[str]:
+            return [item.name for item in self.session.get_outputs()]
+
+        def get_character_list(self, key: str = "character") -> list[str]:
+            return self.meta_dict[key].splitlines()
+
+        def have_key(self, key: str = "character") -> bool:
+            self.meta_dict = self.session.get_modelmeta().custom_metadata_map
+            return key in self.meta_dict.keys()
+
+        @staticmethod
+        def _verify_model(model_path: str | Path) -> None:
+            path = Path(model_path)
+            if not path.exists():
+                raise FileNotFoundError(f"{path} does not exists.")
+            if not path.is_file():
+                raise FileExistsError(f"{path} is not a file.")
+
+    rapid_utils.OrtInferSession = DirectMLOrtInferSession
+    det_module.OrtInferSession = DirectMLOrtInferSession
+    rec_module.OrtInferSession = DirectMLOrtInferSession
+    cls_module.OrtInferSession = DirectMLOrtInferSession
+
+
 def ocr_engine():
     global _OCR_ENGINE
     if RapidOCR is None:
         return None
     if _OCR_ENGINE is None:
-        _OCR_ENGINE = RapidOCR()
+        install_directml_session_patch()
+        if ocr_cuda_requested():
+            try:
+                import onnxruntime as ort
+
+                if hasattr(ort, "preload_dlls"):
+                    # Let ORT find CUDA/cuDNN DLLs from PyTorch or NVIDIA
+                    # site-packages when onnxruntime-gpu is installed.
+                    ort.preload_dlls()
+            except Exception:
+                pass
+        _OCR_ENGINE = RapidOCR(**rapidocr_init_kwargs())
     return _OCR_ENGINE
+
+
+def ocr_runtime_info() -> str:
+    engine = ocr_engine()
+    if engine is None:
+        return "OCR unavailable"
+
+    parts = []
+    session_specs = [
+        ("det", getattr(getattr(engine, "text_detector", None), "infer", None)),
+        ("rec", getattr(getattr(engine, "text_recognizer", None), "session", None)),
+        ("cls", getattr(getattr(engine, "text_cls", None), "infer", None)),
+    ]
+    for label, wrapper in session_specs:
+        session = getattr(wrapper, "session", None)
+        if session is None:
+            continue
+        try:
+            providers = ",".join(session.get_providers())
+        except Exception:
+            providers = "unknown"
+        parts.append(f"{label}={providers}")
+
+    return f"OCR provider {ocr_provider_label()}; " + "; ".join(parts)
 
 
 def preprocess_text_crop(crop: Image.Image) -> Image.Image:
@@ -299,7 +448,7 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
             0.20
             if is_latin
             and digits >= 2
-            and all("right_guard" in item.source for item in items)
+            and all(("right_guard" in item.source or "suffix_guard" in item.source) for item in items)
             else 0.0
         )
 
@@ -311,6 +460,22 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
             other_best_confidence = max(item.confidence for item in other_items)
             other_crop_labels = {item.source.split(":", 1)[0] for item in other_items}
             if len(name) > len(other_name) and other_name and other_name in name:
+                suffix = name[len(other_name) :] if name.startswith(other_name) else ""
+                digit_suffix_from_wide_crop = (
+                    bool(suffix)
+                    and suffix.isdecimal()
+                    and 1 <= len(suffix) <= 4
+                    and bool(crop_labels)
+                    and all(
+                        "wide" in crop_label
+                        or "right_guard" in crop_label
+                        or "suffix_guard" in crop_label
+                        for crop_label in crop_labels
+                    )
+                )
+                if digit_suffix_from_wide_crop:
+                    containment_penalty = max(containment_penalty, 0.34)
+                    continue
                 # A longer string that contains a clean shorter one is often
                 # badge/title bleed at the crop edge (for example SHANE being
                 # read as EMASHANE). Only trust it if multiple independent
@@ -320,8 +485,12 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
                 prefix_restoration = (
                     other_name
                     and name.endswith(other_name)
-                    and 1 <= len(name) - len(other_name) <= 2
+                    and 1 <= len(name) - len(other_name) <= 6
                     and best_confidence >= other_best_confidence - 0.08
+                    and (
+                        len(name) - len(other_name) <= 2
+                        or any("no_badge_left" in item.source for item in items)
+                    )
                 )
                 if prefix_restoration:
                     containment_bonus = max(containment_bonus, 0.16)
@@ -334,12 +503,33 @@ def rank_name_candidates(candidates: list[NameCandidate]) -> tuple[Optional[str]
                 # the true white player name while the longer one came from a
                 # contaminated crop. Give it a small lift if independent crops
                 # or white/gray preprocessing agree.
+                suffix = other_name[len(name) :] if other_name.startswith(name) else ""
+                other_digit_suffix_from_wide_crop = (
+                    bool(suffix)
+                    and suffix.isdecimal()
+                    and 1 <= len(suffix) <= 4
+                    and bool(other_crop_labels)
+                    and all(
+                        "wide" in crop_label
+                        or "right_guard" in crop_label
+                        or "suffix_guard" in crop_label
+                        for crop_label in other_crop_labels
+                    )
+                )
+                if other_digit_suffix_from_wide_crop:
+                    containment_bonus = max(containment_bonus, 0.12)
+                    continue
                 likely_missing_prefix = (
                     other_name.endswith(name)
-                    and 1 <= len(other_name) - len(name) <= 2
-                    and other_best_confidence >= best_confidence - 0.08
+                    and 1 <= len(other_name) - len(name) <= 6
+                    and other_best_confidence >= best_confidence - 0.12
                 )
-                if likely_missing_prefix:
+                likely_missing_suffix = (
+                    other_name.startswith(name)
+                    and 1 <= len(other_name) - len(name) <= 8
+                    and other_best_confidence >= best_confidence - 0.12
+                )
+                if likely_missing_prefix or likely_missing_suffix:
                     containment_penalty = max(containment_penalty, 0.22)
                 elif len(crop_labels) >= 2 or crop_labels != other_crop_labels:
                     containment_bonus = max(containment_bonus, 0.06)
@@ -596,6 +786,9 @@ def choose_player_name_from_votes(
         if white_candidate is not None:
             candidates.append(white_candidate)
 
+        if not fast and "no_badge_left" in label:
+            continue
+
         name, confidence = rank_name_candidates(candidates)
         if name and is_latin_player_name(name):
             letters = sum(1 for character in name if is_latin_character(character))
@@ -607,10 +800,16 @@ def choose_player_name_from_votes(
                     if ":" in candidate.source
                 }
             )
+            crop_labels_seen = {candidate.source.split(":", 1)[0] for candidate in candidates}
+            suffix_guard_seen = any(
+                "right_guard" in crop_label or "suffix_guard" in crop_label
+                for crop_label in crop_labels_seen
+            )
             if fast and ((letters >= 4 and confidence >= 0.68) or (letters == 3 and confidence >= 0.92)):
                 return name, confidence
             if (
                 not fast
+                and suffix_guard_seen
                 and (crop_label_count >= 2 or source_kind_count >= 2)
                 and ((letters >= 4 and confidence >= 0.82) or (letters == 3 and confidence >= 0.94))
             ):
@@ -666,10 +865,17 @@ def name_range_variants(
             ("wide", name_x1_ratio + 0.004, name_x2_ratio + 0.035),
         ]
     variants = [
+        # Some scoreboard rows have no circular badge/title before the name.
+        # In that layout the text starts much farther left, so the normal
+        # badge-safe crops can chop off the first letters (ELGATO -> LGATO).
+        # Keep the right edge conservative so scoreboard numbers are less
+        # likely to bleed into the OCR result.
+        ("no_badge_left", max(0.0, name_x1_ratio - 0.045), name_x2_ratio),
         ("base", name_x1_ratio, name_x2_ratio),
         ("badge_safe", name_x1_ratio + 0.018, name_x2_ratio + 0.020),
         ("wide", name_x1_ratio + 0.004, name_x2_ratio + 0.035),
         ("right_guard", name_x1_ratio, name_x2_ratio + 0.055),
+        ("suffix_guard", name_x1_ratio + 0.002, name_x2_ratio + 0.075),
     ]
     return variants
 
@@ -742,7 +948,12 @@ def extract_scoreboard_players(
             confidence = 0.0
             crop_pairs: list[tuple[str, Image.Image, Image.Image]] = []
             for name_x1_ratio, name_x2_ratio in name_ranges:
-                vertical_ranges = [("main", name_bottom)]
+                vertical_ranges = []
+                if layout_name != "hero_detail_panel_scoreboard":
+                    name_only_bottom = min(row_bottom - inset, round(row_top + row_height * 0.54))
+                    if name_only_bottom > row_top + inset + 8:
+                        vertical_ranges.append(("name_only", name_only_bottom))
+                vertical_ranges.append(("main", name_bottom))
                 full_name_bottom = row_bottom - inset
                 if full_name_bottom > name_bottom + 2:
                     vertical_ranges.append(("full", full_name_bottom))

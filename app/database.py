@@ -340,6 +340,187 @@ def set_player_note(player_name: str, note_kind: str | None) -> None:
         connection.commit()
 
 
+def player_name_merge_plan(name_a: str, name_b: str) -> dict[str, Any]:
+    names = [name_a.strip(), name_b.strip()]
+    if not names[0] or not names[1]:
+        raise ValueError("Both player names are required.")
+
+    normalized = [normalize_player_name(name) for name in names]
+    if normalized[0] == normalized[1]:
+        raise ValueError("Those names already normalize to the same player.")
+
+    with connect() as connection:
+        counts: list[dict[str, Any]] = []
+        for index, (name, normalized_name) in enumerate(zip(names, normalized)):
+            match_row = connection.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT match_id) AS matches,
+                    COUNT(*) AS match_rows
+                FROM player_slots
+                WHERE player_name IS NOT NULL
+                  AND lower(player_name) = ?
+                """,
+                (normalized_name,),
+            ).fetchone()
+            scan_row = connection.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT scan_id) AS scans,
+                    COUNT(*) AS scan_rows
+                FROM opening_scan_players
+                WHERE player_name IS NOT NULL
+                  AND lower(player_name) = ?
+                """,
+                (normalized_name,),
+            ).fetchone()
+            display_row = connection.execute(
+                """
+                SELECT player_name
+                FROM (
+                    SELECT player_name, COUNT(*) AS appearances
+                    FROM player_slots
+                    WHERE player_name IS NOT NULL
+                      AND lower(player_name) = ?
+                    GROUP BY player_name
+                    UNION ALL
+                    SELECT player_name, COUNT(*) AS appearances
+                    FROM opening_scan_players
+                    WHERE player_name IS NOT NULL
+                      AND lower(player_name) = ?
+                    GROUP BY player_name
+                )
+                ORDER BY appearances DESC, length(player_name) DESC
+                LIMIT 1
+                """,
+                (normalized_name, normalized_name),
+            ).fetchone()
+            counts.append(
+                {
+                    "input": name,
+                    "normalized": normalized_name,
+                    "display_name": str(display_row["player_name"] if display_row else name).strip(),
+                    "matches": int(match_row["matches"] or 0),
+                    "match_rows": int(match_row["match_rows"] or 0),
+                    "scans": int(scan_row["scans"] or 0),
+                    "scan_rows": int(scan_row["scan_rows"] or 0),
+                    "input_order": index,
+                }
+            )
+
+    if not any(item["match_rows"] or item["scan_rows"] for item in counts):
+        raise ValueError("Neither name exists in match or scan history.")
+    if any(not (item["match_rows"] or item["scan_rows"]) for item in counts):
+        missing = next(item for item in counts if not (item["match_rows"] or item["scan_rows"]))
+        raise ValueError(f"'{missing['input']}' was not found in match or scan history.")
+
+    canonical = max(
+        counts,
+        key=lambda item: (
+            item["matches"],
+            item["match_rows"],
+            item["scans"],
+            item["scan_rows"],
+            -item["input_order"],
+        ),
+    )
+    merged = counts[1] if canonical is counts[0] else counts[0]
+    return {
+        "canonical": canonical,
+        "merged": merged,
+        "names": counts,
+    }
+
+
+def merge_player_names(name_a: str, name_b: str) -> dict[str, Any]:
+    plan = player_name_merge_plan(name_a, name_b)
+    canonical = plan["canonical"]
+    merged = plan["merged"]
+    canonical_name = str(canonical["display_name"]).strip()
+    canonical_normalized = str(canonical["normalized"])
+    merged_normalized = str(merged["normalized"])
+
+    with connect() as connection:
+        affected_match_rows = connection.execute(
+            """
+            SELECT DISTINCT match_id
+            FROM player_slots
+            WHERE player_name IS NOT NULL
+              AND lower(player_name) = ?
+            """,
+            (merged_normalized,),
+        ).fetchall()
+        affected_match_ids = [int(row["match_id"]) for row in affected_match_rows]
+
+        match_cursor = connection.execute(
+            """
+            UPDATE player_slots
+            SET player_name = ?
+            WHERE player_name IS NOT NULL
+              AND lower(player_name) = ?
+            """,
+            (canonical_name, merged_normalized),
+        )
+        scan_cursor = connection.execute(
+            """
+            UPDATE opening_scan_players
+            SET player_name = ?
+            WHERE player_name IS NOT NULL
+              AND lower(player_name) = ?
+            """,
+            (canonical_name, merged_normalized),
+        )
+
+        canonical_note = connection.execute(
+            "SELECT note_kind FROM player_notes WHERE normalized_player_name = ?",
+            (canonical_normalized,),
+        ).fetchone()
+        merged_note = connection.execute(
+            "SELECT note_kind FROM player_notes WHERE normalized_player_name = ?",
+            (merged_normalized,),
+        ).fetchone()
+        if canonical_note is None and merged_note is not None:
+            now = utc_now()
+            connection.execute(
+                """
+                INSERT INTO player_notes (
+                    normalized_player_name,
+                    player_name,
+                    note_kind,
+                    updated_at,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(normalized_player_name) DO UPDATE SET
+                    player_name = excluded.player_name,
+                    note_kind = excluded.note_kind,
+                    updated_at = excluded.updated_at
+                """,
+                (canonical_normalized, canonical_name, merged_note["note_kind"], now, now),
+            )
+        connection.execute(
+            "DELETE FROM player_notes WHERE normalized_player_name = ?",
+            (merged_normalized,),
+        )
+        connection.execute(
+            "UPDATE player_notes SET player_name = ? WHERE normalized_player_name = ?",
+            (canonical_name, canonical_normalized),
+        )
+        connection.commit()
+
+    for match_id in affected_match_ids:
+        refresh_match_fingerprint(match_id)
+
+    return {
+        **plan,
+        "canonical_name": canonical_name,
+        "merged_name": str(merged["display_name"]),
+        "updated_match_rows": int(match_cursor.rowcount or 0),
+        "updated_scan_rows": int(scan_cursor.rowcount or 0),
+        "updated_matches": len(affected_match_ids),
+    }
+
+
 def attach_player_note(player: dict[str, Any]) -> dict[str, Any]:
     note = player_note(str(player.get("player_name") or ""))
     player["note_kind"] = note["note_kind"] if note else None
@@ -655,6 +836,38 @@ def update_match_result(match_id: int, match_result: str | None) -> None:
             (normalized_result, match_id),
         )
         connection.commit()
+
+
+def delete_match(match_id: int) -> dict[str, int]:
+    with connect() as connection:
+        match_count = int(
+            connection.execute("SELECT COUNT(*) FROM matches WHERE id = ?", (match_id,)).fetchone()[0]
+            or 0
+        )
+        player_count = int(
+            connection.execute("SELECT COUNT(*) FROM player_slots WHERE match_id = ?", (match_id,)).fetchone()[0]
+            or 0
+        )
+        mark_count = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM debug_marks WHERE context_type = 'match' AND context_id = ?",
+                (match_id,),
+            ).fetchone()[0]
+            or 0
+        )
+        connection.execute(
+            "DELETE FROM debug_marks WHERE context_type = 'match' AND context_id = ?",
+            (match_id,),
+        )
+        connection.execute("DELETE FROM player_slots WHERE match_id = ?", (match_id,))
+        connection.execute("DELETE FROM matches WHERE id = ?", (match_id,))
+        connection.commit()
+
+    return {
+        "matches": match_count,
+        "players": player_count,
+        "debug_marks": mark_count,
+    }
 
 
 def update_match_player_hero(
